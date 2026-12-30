@@ -1,4 +1,4 @@
-# Throwaway Postgres for tests and local development. Data lives in memory.
+# Throwaway Postgres and Redis for tests and local development. Data lives in memory.
 services:
   postgres:
     image: postgres:17-alpine
@@ -9,6 +9,14 @@ services:
     tmpfs: ["/var/lib/postgresql/data"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U postgres -h 127.0.0.1"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+  redis:
+    image: redis:7.4-alpine
+    ports: ["127.0.0.1:56379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
       interval: 1s
       timeout: 3s
       retries: 30

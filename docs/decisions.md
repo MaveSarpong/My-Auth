@@ -1,0 +1,205 @@
+# Architectural decisions
+
+What we chose, why, what it costs, and what we expect to happen because of it.
+[architecture.md](architecture.md) describes the system itself.
+
+Each decision is marked **Built**, **Planned** or **Proposed** (not agreed yet).
+"Expected" lines are predictions until a load test confirms them. Measurements come
+from a 4-core, 8 GB development laptop, so they show scale, not production capacity.
+
+## Summary
+
+| # | Decision | Main cost | Status |
+|---|---|---|---|
+| 1 | Apps verify tokens themselves | Logout is not instant | Built |
+| 2 | Self-hosted first, hosted from the same code | Hard scaling problems come later | Self-hosted built |
+| 3 | Map onto the tenant's users table | We depend on a table we do not control | Built |
+| 4 | Treat `auth.yaml` as untrusted | Stricter rules for tenants | Built, hosted parts planned |
+| 5 | Sign with a private key, check with a public one | A key file to protect | Built |
+| 6 | Random refresh tokens, replaced on each use | Some honest clients get logged out | Built |
+| 7 | Argon2id in a limited worker pool | Logins are slow and use a lot of memory | Built |
+| 8 | Simple Redis counters for login limits | Strangers can lock someone out | Built |
+| 9 | Keep logins working when Redis is down | No limits during that time | Built |
+| 10 | Isolate tenants from each other | More limits to tune | Mostly planned |
+| 11 | Python first | Slower token checks than Go or Rust | Built |
+| 12 | List browser origins in `auth.yaml` | One more setting per project | Proposed |
+
+## Decisions
+
+### 1. Apps verify tokens themselves
+
+The first idea was middleware that sent every request to the auth server. Instead,
+the SDK checks tokens inside the app, using public keys it caches.
+
+- **Why:** otherwise the auth server would be a bottleneck and a single point of
+  failure for every app, and would add a network trip to every request.
+- **Trade-off:** logout ends the refresh token at once, but an access token already
+  issued works until it expires: 10 minutes by default. The same applies to a
+  deactivated user.
+- **Expected:** auth server load grows with logins and refreshes, not with total
+  traffic. If it goes down, signed-in users carry on until their token expires.
+- **Seen so far:** an app kept serving a signed-in user with the auth server
+  stopped. One check took about 0.4 ms (median) and 2 ms (p99).
+
+### 2. Self-hosted first, hosted from the same code
+
+Self-hosted means one project runs its own server beside its database. Hosted means
+one server handles many projects. We planned to start with hosted, then switched.
+
+- **Why:** a full login flow for one tenant had to work before many tenants could
+  be tested. Self-hosting also keeps database credentials with their owner.
+- **Trade-off:** connection pools, noisy neighbours and encrypted credentials, the
+  main things this project is meant to explore, come later.
+- **Expected:** `create_app` currently fixes one project for the life of the process.
+  Hosted mode must look up the project on each request, so that part will change
+  most. The queries, password and token code should carry over.
+
+### 3. Map onto the tenant's users table
+
+Tenants say which of their columns hold the ID, email and password hash. They cannot
+define arbitrary schemas. Our own tables live in a separate `myauth` schema.
+
+- **Why:** each supported schema shape would be code to maintain forever. We also
+  never have to alter a table we do not own.
+- **Trade-off:** user IDs may be any type, so sessions store them as text without a
+  foreign key. Deleting a user leaves their sessions behind.
+- **Expected:** leftovers are harmless, because refresh checks that the user still
+  exists, but these tables will grow until a cleanup job is built. If a tenant
+  changes a mapped column while the server runs, logins fail until it is fixed.
+- **Also:** `migrate` and server startup check the table and explain any mismatch,
+  rather than letting registration fail later.
+
+### 4. Treat `auth.yaml` as untrusted
+
+- **Why:** in hosted mode, strangers write this file and our server acts on it.
+- **Built:** table and column names must be plain identifiers, because they go into
+  SQL. Unknown settings are errors, so a typo cannot silently weaken security. Error
+  messages never repeat values, which could be a pasted password.
+- **Planned:** a hosted server must never read `url_env` from its own environment, or
+  one tenant could name another's variable and reach their database. It must also
+  refuse to connect to private network addresses.
+- **Trade-off:** tables with spaces or punctuation in their names are not supported.
+
+### 5. Sign with a private key, check with a public one
+
+Tokens are signed with Ed25519. Each token also names the project it is for (`aud`).
+
+- **Why:** with one shared secret, any app able to check a token could also forge
+  one. The public key can only check. Naming the project stops a token for user 42
+  of one app from working as user 42 of another.
+- **Trade-off:** anyone who gets `signing.pem` can sign in as anyone.
+- **Expected:** key rotation is not built, so replacing the key makes apps reject
+  current access tokens. Sessions survive, and apps recover by refreshing, but all
+  of them will refresh at about the same time.
+- **Also:** the SDK fetches keys at most once every 5 seconds, so made-up tokens
+  cannot be used to flood the auth server.
+
+### 6. Random refresh tokens, replaced on each use
+
+Only a hash is stored. Using an old token again ends the whole session.
+
+- **Why:** a stolen token is then noticed as soon as both the thief and the real user
+  have used it. One database update both checks and claims the token, so two
+  simultaneous requests cannot both succeed.
+- **Trade-off:** we cannot tell a thief from an honest client that retries.
+- **Expected:** some unexplained logouts. The likely causes are two browser tabs
+  refreshing together, or a client that retries after losing the response. Clients
+  should let only one refresh run at a time. If that is not enough, a grace period
+  of a few seconds would help, at some cost in security.
+- **Changed:** we dropped the `refresh_rotation` setting. Turning it off would only
+  have made a project less safe.
+
+### 7. Argon2id in a limited worker pool
+
+- **Why:** slow, memory-hungry hashing makes stolen passwords expensive to guess.
+  Running it outside the event loop keeps other requests moving, and the queue limit
+  stops a flood of logins from piling up without end.
+- **Trade-off:** each hash uses 64 MiB. With 4 workers, that is up to 256 MiB.
+- **Seen so far:** about 9 password checks a second.
+- **Expected:** this will be the first limit a login load test hits. With 4 workers,
+  32 checks may be queued or running, so the slowest accepted login should wait
+  roughly 3 to 4 seconds. Beyond that, callers get a 503.
+- **Open question:** OWASP also accepts 19 MiB, 2 passes and 1 lane, which should
+  allow more logins per second. Measure on the real hardware before choosing.
+- **Also:** existing bcrypt hashes still work and are upgraded at the next login.
+
+### 8. Simple Redis counters for login limits
+
+30 register or login tries a minute per address, and 10 failed logins in 15 minutes
+per email.
+
+- **Why counters:** Redis adds one and returns the new number in a single step, so
+  simultaneous requests cannot share a count. The sliding-window script from the
+  earlier project is more exact, but login limits do not need that.
+- **Trade-off:** the window resets, so someone can make 30 tries at the end of one
+  minute and 30 more at the start of the next.
+- **Why emails without an account lock too:** otherwise a lockout would reveal which
+  emails are registered. Registration still reveals this through its "already
+  registered" answer, until email verification exists.
+- **Expected:**
+  - A stranger can lock someone out for 15 minutes on purpose.
+  - Offices and universities sharing one address may hit the 30-a-minute limit.
+  - If an app's backend passes logins along, all its users look like one address and
+    share one limit. Browsers should call the auth server directly. Otherwise, set
+    `FORWARDED_ALLOW_IPS` to the backend's address and have it send
+    `X-Forwarded-For`. That header must never be trusted from just anyone, or
+    attackers can invent a new address for every request.
+
+### 9. Keep logins working when Redis is down
+
+- **Why:** a Redis failure should not stop everyone from logging in.
+- **Trade-off:** there are no limits during that time. Decision 7 still caps how much
+  password work can queue.
+- **Expected:** logins get slower too, because each one waits for Redis to time out.
+  The server logs an error every time, so this should trigger an alert.
+
+### 10. Isolate tenants from each other
+
+- **Why:** in hosted mode, one tenant's slow database must not slow down the rest.
+- **Built:** connection and query timeouts of 5 seconds, and at most 10 connections.
+- **Planned:** a small pool per tenant, opened on first use and closed when idle, an
+  overall cap, and a limit on each tenant's concurrent work.
+- **Trade-off:** a tenant returning after a quiet period waits for a new connection.
+- **Expected:** the password worker pool is shared, so a login flood at one tenant
+  will slow logins for all of them, even with separate database pools. It will
+  probably need a limit per tenant as well.
+
+### 11. Python first
+
+- **Why:** rewriting before measuring risks optimising the wrong part.
+- **Expected:** a faster language will not help logins much, because Argon2 is already
+  compiled code and slow on purpose. Token checking is the likelier candidate, since
+  it runs on every request. The 0.4 ms above is the figure to beat.
+
+### 12. List browser origins in `auth.yaml` (proposed)
+
+Browsers block a page from calling an auth server on another domain unless that
+server allows it (CORS). The server would do the enforcing; the list of domains would
+be a setting for each project.
+
+- **Why:** adding a project or domain should not mean editing server code.
+- **Expected:** without this, frontends on another domain cannot log in directly. In
+  hosted mode the list must be looked up per project, so that one project's site
+  cannot call another's login.
+- **Limits:** this only affects browsers. Scripts ignore it, so it does not replace
+  the login limits.
+
+## Changes made along the way
+
+| What happened | What we changed | Effect |
+|---|---|---|
+| Under load, correct passwords were reported as wrong. Argon2 had run out of memory, and we treated every failure as a mismatch. | Only a real mismatch counts as wrong. Anything else returns 503. | Users are asked to retry instead of being told their password is wrong. |
+| A dropped tenant database returned a 500, and listing Postgres error codes missed a case. | Any failure to connect counts as "unavailable". | Clients get a 503 they can retry. |
+| Tests failed at random when memory ran low. | Server tests use cheap hashing. | Reliable and faster, but tests say nothing about real login speed. |
+| Lockouts were planned as a table in the tenant's database. | They became Redis counters. | Less code and no extra database writes, but losing Redis clears all lockouts. |
+| Some code was more complicated than it needed to be. | We simplified five places. | A logout at the same instant as a refresh may still yield one access token, which expires as usual. |
+
+## Known gaps
+
+Needed before public use:
+
+- Email verification and password reset
+- Password change, which must also end that user's sessions
+- Signing key rotation
+- Cleanup of expired sessions
+- An audit log

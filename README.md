@@ -2,8 +2,9 @@
 
 Auth for many projects, where each project keeps its users in its own database.
 Early stage: one project works end to end. It is not ready for public use, because
-rate limits and email verification are missing.
-See [docs/architecture.md](docs/architecture.md).
+email verification and password reset are missing.
+See the [architecture](docs/architecture.md) and the
+[decisions behind it](docs/decisions.md).
 
 ## Run it for one project
 
@@ -16,7 +17,7 @@ uv run myauth validate          # checks the file without connecting to anything
 uv run myauth-server keygen     # creates signing.pem; keep it secret
 ```
 
-Set `DATABASE_URL` in your environment, then:
+Set `DATABASE_URL` and `REDIS_URL` in your environment, then:
 
 ```
 uv run myauth migrate           # creates our tables in a separate `myauth` schema
@@ -30,6 +31,11 @@ uv run myauth-server run        # http://localhost:8000, API docs at /docs
 | `POST /refresh` | `refresh_token` |
 | `POST /logout` | `refresh_token` |
 | `GET /.well-known/jwks.json` | |
+
+Too many tries get a 429 with `Retry-After`: 30 a minute from one address, and 10
+wrong passwords in 15 minutes for one email. If the server sits behind a proxy, set
+`FORWARDED_ALLOW_IPS` to the proxy's address. Otherwise every user appears to share
+one address, and they will hit the limit together.
 
 ## Protect an app
 
@@ -49,8 +55,6 @@ your app, so the auth server is not called on each request.
 - If browsers on another domain call your app, add `CORSMiddleware` after
   `AuthMiddleware`, so that preflight requests are answered first.
 
-Full example: [examples/notes_app.py](examples/notes_app.py).
-
 ## Checks
 
 Tests need Docker. They create and drop their own databases.
@@ -58,7 +62,7 @@ Tests need Docker. They create and drop their own databases.
 ```
 docker compose up -d --wait
 uv run pytest
-uv run ruff check packages examples
-uv run ruff format --check packages examples
+uv run ruff check packages
+uv run ruff format --check packages
 uv run mypy
 ```

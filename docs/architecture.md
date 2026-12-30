@@ -5,8 +5,8 @@ A project describes itself in `auth.yaml`, and its backend verifies tokens
 locally with an SDK. "myauth" is a working name.
 
 Status: one self-hosted project works end to end with email and password, and apps
-can verify its tokens with the Python SDK. Hosted mode, rate limits and OAuth are
-still the plan. See the build order.
+can verify its tokens with the Python SDK. Hosted mode, email features and OAuth
+are still the plan. See the build order.
 
 ## Shape
 
@@ -38,61 +38,28 @@ keep working until their access token expires; only login and refresh fail.
 | Data | Location |
 |---|---|
 | Email, password hash | Tenant's own users table, reached by field mapping |
-| Refresh sessions, OAuth links, lockouts, audit log | Tenant's database, in tables we create |
+| Refresh sessions, OAuth links, audit log | Tenant's database, in tables we create |
 | Tenant slug, status, validated config | Control database |
 | Tenant database credentials, private signing keys | Control database, encrypted |
-| Rate-limit counters | Redis; safe to lose |
+| Rate-limit and lockout counters | Redis; safe to lose |
 
-Lockouts and sessions get their own tables so we never alter a tenant's users table.
+Sessions get their own tables so we never alter a tenant's users table.
 
 Self-hosted mode is the same server with one tenant, loaded from `auth.yaml` and
 the environment instead of the control database.
 
 ## Decisions
 
-**1. Tokens are signed with asymmetric keys, separately per tenant.**
-With a shared secret, any app that can verify a token can also forge one. Each
-tenant gets its own keys, issuer and JWKS URL, so one tenant's token is invalid
-at another. SDKs pin the algorithm rather than trusting the token header.
-
-**2. Access tokens are short-lived; refresh tokens are random strings.**
-Refresh tokens are stored only as hashes and replaced on every use, in one atomic
-database update. Reusing an old one revokes that whole login session. Rotation is
-always on, so it is not a setting in `auth.yaml`.
-
-**3. Revocation is not instant.** Logout and password changes kill the refresh
-session at once, but an issued access token lasts until it expires (10 minutes by
-default). Instant revocation would need a network check on every request.
-
-**4. `auth.yaml` is untrusted input.**
-- Table and column names go into SQL, so only plain identifiers are accepted.
-- In hosted mode the server must **never** look up `url_env` in its own environment.
-  Otherwise a tenant could name another tenant's variable, or the control
-  database's. Credentials are stored per tenant ID; `url_env` applies only to the
-  CLI and self-hosted mode.
-- A hosted tenant also chooses which host we connect to, so private and loopback
-  addresses must be blocked before outsiders can register.
-
-**5. One slow tenant must not hurt the others.** Connection pools are created on
-first use, small, closed when idle, and capped in total. Every tenant has a
-connection timeout, a query timeout and a limit on concurrent work. Past that
-limit its requests fail fast. Built so far: the timeouts and a capped pool.
-
-**6. Password hashing runs in a bounded worker pool.** New hashes use Argon2id.
-Existing bcrypt hashes still verify and are upgraded at next login. When the queue
-is full or memory runs out, the answer is 503, never "wrong password".
-
-**7. Python first.** Another language comes in only when a load test shows which
-part needs it.
+See [decisions.md](decisions.md) for what we chose, why, and what each choice costs.
 
 ## What we take from the earlier projects
 
 `Rate Limit API` and `asgi-ratelimit` are references. They are separate
 repositories outside this one, and nothing here imports them.
 
-Worth porting from `Rate Limit API`: the atomic Redis sliding-window script,
-account lockout, and the audit event list. From `asgi-ratelimit`: the plain ASGI
-middleware structure, as a pattern for the SDK.
+Worth porting from `Rate Limit API`: the audit event list, and the atomic Redis
+sliding-window script if per-tenant limits ever need that precision. From
+`asgi-ratelimit`: the plain ASGI middleware structure, as a pattern for the SDK.
 
 Problems in `Rate Limit API` that must not come along:
 
@@ -111,10 +78,8 @@ Problems in `Rate Limit API` that must not come along:
 1. **Config contract and CLI basics.** Done.
 2. **One tenant, end to end.** Server in self-hosted mode with `migrate`, register,
    login, refresh, logout and JWKS, tested against real Postgres. Done.
-3. **Python SDK** and a small demo app (`examples/notes_app.py`). Done.
-   Before any public use, the server also needs: rate limits and account lockout,
-   email verification and password reset, signing key rotation, and cleanup of
-   expired sessions.
+3. **Python SDK.** Done.
+   Before any public use, close the [known gaps](decisions.md#known-gaps).
 4. **Hosted mode.** Tenant registry, encrypted credentials, pool manager.
 5. **Break it.** Record throughput and p99 latency, then repeat with one tenant's
    database made slow. Target: other tenants' p99 barely moves.
