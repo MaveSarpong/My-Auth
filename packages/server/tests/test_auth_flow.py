@@ -1,0 +1,204 @@
+import asyncio
+from collections.abc import AsyncIterator
+from typing import Any
+
+import asyncpg
+import bcrypt
+import jwt
+import pytest
+from httpx import ASGITransport, AsyncClient, Response
+from myauth_config import parse_config
+from myauth_db import SetupError, migrate
+from myauth_server.app import create_app
+from myauth_server.tokens import generate_key
+
+ISSUER = "https://auth.example.com"
+USER = {"email": "Ama@example.com", "password": "correct horse"}
+
+
+@pytest.fixture
+async def db(database: str) -> AsyncIterator[Any]:
+    conn = await asyncpg.connect(database)
+    await migrate(conn)
+    yield conn
+    await conn.close()
+
+
+@pytest.fixture
+async def client(database: str, db: Any, config_text: str) -> AsyncIterator[AsyncClient]:
+    app = create_app(parse_config(config_text), database, generate_key(), ISSUER)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(
+            transport=ASGITransport(app, raise_app_exceptions=False), base_url="http://test"
+        ) as http,
+    ):
+        yield http
+
+
+async def sign_in(client: AsyncClient) -> dict[str, Any]:
+    assert (await client.post("/register", json=USER)).status_code == 201
+    response = await client.post("/login", json=USER)
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    tokens: dict[str, Any] = response.json()
+    return tokens
+
+
+async def refresh(client: AsyncClient, token: str) -> Response:
+    return await client.post("/refresh", json={"refresh_token": token})
+
+
+async def test_access_token_verifies_with_only_the_public_key(client: AsyncClient) -> None:
+    tokens = await sign_in(client)
+    jwks = jwt.PyJWKSet.from_dict((await client.get("/.well-known/jwks.json")).json())
+    key = jwks[jwt.get_unverified_header(tokens["access_token"])["kid"]]
+    claims = jwt.decode(
+        tokens["access_token"], key, algorithms=["EdDSA"], audience="demo-app", issuer=ISSUER
+    )
+    assert claims["sub"] == "1"
+    assert claims["exp"] - claims["iat"] == tokens["expires_in"] == 600
+
+
+async def test_jwks_never_contains_the_private_key(client: AsyncClient) -> None:
+    [key] = (await client.get("/.well-known/jwks.json")).json()["keys"]
+    assert set(key) == {"kty", "crv", "x", "kid", "use", "alg"}
+
+
+async def test_secrets_are_stored_only_as_hashes(client: AsyncClient, db: Any) -> None:
+    tokens = await sign_in(client)
+    assert (await db.fetchval("SELECT pwd_hash FROM app_users")).startswith("$argon2id$")
+    stored = await db.fetchval("SELECT token_hash FROM myauth.refresh_tokens")
+    assert stored != tokens["refresh_token"].encode()
+
+
+async def test_email_case_cannot_create_a_second_account(client: AsyncClient) -> None:
+    await sign_in(client)
+    for email in ("Ama@example.com", "ama@EXAMPLE.com"):
+        assert (await client.post("/register", json={**USER, "email": email})).status_code == 409
+
+
+async def test_simultaneous_registration_creates_one_account(client: AsyncClient, db: Any) -> None:
+    responses = await asyncio.gather(*(client.post("/register", json=USER) for _ in range(5)))
+    assert sorted(r.status_code for r in responses) == [201, 409, 409, 409, 409]
+    assert await db.fetchval("SELECT count(*) FROM app_users") == 1
+
+
+async def test_login_failures_all_look_the_same(client: AsyncClient, db: Any) -> None:
+    await sign_in(client)
+    await db.execute("INSERT INTO app_users (email_address) VALUES ('oauth-only@example.com')")
+    wrong = await client.post("/login", json={**USER, "password": "nope"})
+    unknown = await client.post("/login", json={**USER, "email": "nobody@example.com"})
+    no_password = await client.post("/login", json={**USER, "email": "oauth-only@example.com"})
+    await db.execute("UPDATE app_users SET active = false")
+    inactive = await client.post("/login", json=USER)
+    for response in (wrong, unknown, no_password, inactive):
+        assert response.status_code == 401
+        assert response.json() == wrong.json()
+
+
+async def test_existing_bcrypt_user_logs_in_and_is_upgraded(client: AsyncClient, db: Any) -> None:
+    old = bcrypt.hashpw(USER["password"].encode(), bcrypt.gensalt(4)).decode()
+    await db.execute(
+        "INSERT INTO app_users (email_address, pwd_hash) VALUES ($1, $2)", USER["email"], old
+    )
+    assert (await client.post("/login", json=USER)).status_code == 200
+    assert (await db.fetchval("SELECT pwd_hash FROM app_users")).startswith("$argon2id$")
+    assert (await client.post("/login", json=USER)).status_code == 200
+
+
+async def test_refresh_replaces_the_token(client: AsyncClient) -> None:
+    first = (await sign_in(client))["refresh_token"]
+    second = (await refresh(client, first)).json()["refresh_token"]
+    assert second != first
+    assert (await refresh(client, second)).status_code == 200
+
+
+async def test_reusing_an_old_refresh_token_ends_the_session(client: AsyncClient) -> None:
+    first = (await sign_in(client))["refresh_token"]
+    second = (await refresh(client, first)).json()["refresh_token"]
+    assert (await refresh(client, first)).status_code == 401
+    assert (await refresh(client, second)).status_code == 401
+
+
+async def test_simultaneous_refreshes_cannot_both_win(client: AsyncClient) -> None:
+    token = (await sign_in(client))["refresh_token"]
+    responses = await asyncio.gather(*(refresh(client, token) for _ in range(8)))
+    assert sorted(r.status_code for r in responses) == [200] + [401] * 7
+
+
+async def test_logout_ends_only_that_session(client: AsyncClient) -> None:
+    phone = (await sign_in(client))["refresh_token"]
+    laptop = (await client.post("/login", json=USER)).json()["refresh_token"]
+    for _ in range(2):  # logging out twice is harmless
+        response = await client.post("/logout", json={"refresh_token": phone})
+        assert response.status_code == 204
+    assert (await refresh(client, phone)).status_code == 401
+    assert (await refresh(client, laptop)).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE app_users SET active = false",
+        "DELETE FROM app_users",
+        "UPDATE myauth.sessions SET expires_at = now()",
+    ],
+)
+async def test_refresh_stops_when_the_user_or_session_is_gone(
+    client: AsyncClient, db: Any, change: str
+) -> None:
+    token = (await sign_in(client))["refresh_token"]
+    await db.execute(change)
+    assert (await refresh(client, token)).status_code == 401
+
+
+async def test_validation_errors_do_not_echo_the_password(client: AsyncClient) -> None:
+    response = await client.post("/register", json={"email": "a@example.com", "password": "hunt2"})
+    assert response.status_code == 422
+    assert "password" in response.text
+    assert "hunt2" not in response.text
+
+
+async def test_malformed_input_is_a_client_error(client: AsyncClient) -> None:
+    assert (await client.post("/login", json={**USER, "email": "a\x00b"})).status_code == 422
+    assert (await refresh(client, "not-a-token")).status_code == 401
+
+
+async def test_server_works_with_uuid_ids_that_have_no_default(
+    empty_database: str, config_text: str
+) -> None:
+    conn = await asyncpg.connect(empty_database)
+    await conn.execute(
+        "CREATE TABLE app_users (user_id uuid PRIMARY KEY, email_address text UNIQUE NOT NULL, "
+        "pwd_hash text NOT NULL, active boolean NOT NULL)"
+    )
+    await migrate(conn)
+    await conn.close()
+    app = create_app(parse_config(config_text), empty_database, generate_key(), ISSUER)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app), base_url="http://test") as http,
+    ):
+        token = (await sign_in(http))["refresh_token"]
+        assert (await refresh(http, token)).status_code == 200
+
+
+async def test_server_refuses_to_start_before_migration(database: str, config_text: str) -> None:
+    app = create_app(parse_config(config_text), database, generate_key(), ISSUER)
+    with pytest.raises(SetupError, match="myauth migrate"):
+        async with app.router.lifespan_context(app):
+            pass
+
+
+async def test_losing_the_database_is_a_retryable_error(client: AsyncClient, database: str) -> None:
+    await sign_in(client)
+    server, name = database.rsplit("/", 1)
+    admin = await asyncpg.connect(f"{server}/postgres")
+    await admin.execute(f"DROP DATABASE {name} WITH (FORCE)")
+    await admin.execute(f"CREATE DATABASE {name} ALLOW_CONNECTIONS false")
+    await admin.close()
+    for _ in range(3):  # the first may hit a dropped connection, later ones a refused one
+        response = await client.post("/login", json=USER)
+        assert response.status_code == 503
+        assert response.headers["retry-after"] == "1"
