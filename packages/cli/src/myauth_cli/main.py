@@ -1,9 +1,13 @@
 import argparse
+import asyncio
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from myauth_config import ConfigError, load_config
+import asyncpg
+from myauth_config import AuthConfig, ConfigError, load_config
+from myauth_db import SetupError, database_url, inspect_users_table, open_pool
+from myauth_db import migrate as apply_migrations
 
 DEFAULT_PATH = Path("auth.yaml")
 
@@ -64,12 +68,39 @@ def validate(path: Path) -> int:
     return 0
 
 
+async def _migrate(config: AuthConfig) -> int:
+    pool = await open_pool(database_url(config), max_size=1)
+    try:
+        async with pool.acquire() as conn:
+            # Check first, so a wrong mapping leaves the database untouched.
+            await inspect_users_table(conn, config)
+            return await apply_migrations(conn)
+    finally:
+        await pool.close()
+
+
+def migrate(path: Path) -> int:
+    try:
+        applied = asyncio.run(_migrate(load_config(path)))
+    except (ConfigError, SetupError) as exc:
+        print("Nothing was changed:", file=sys.stderr)
+        for problem in exc.problems:
+            print(f"  - {problem}", file=sys.stderr)
+        return 1
+    except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+        print(f"Migration failed and was rolled back: {exc}", file=sys.stderr)
+        return 1
+    print(f"Applied {applied} migration(s)." if applied else "Already up to date.")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="myauth")
     commands = parser.add_subparsers(required=True, metavar="command")
     for name, handler, summary in (
         ("init", init, "create a starter auth.yaml"),
         ("validate", validate, "check auth.yaml without connecting to anything"),
+        ("migrate", migrate, "create the tables we need in your database"),
     ):
         command = commands.add_parser(name, help=summary)
         command.add_argument("path", nargs="?", type=Path, default=DEFAULT_PATH)

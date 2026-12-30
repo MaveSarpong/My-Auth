@@ -3,13 +3,14 @@ name = "myauth-cli"
 version = "0.1.0"
 description = "Command line tool tenants use to create and check auth.yaml."
 requires-python = ">=3.12"
-dependencies = ["myauth-config"]
+dependencies = ["myauth-config", "myauth-db"]
 
 [project.scripts]
 myauth = "myauth_cli.main:main"
 
 [tool.uv.sources]
 myauth-config = { workspace = true }
+myauth-db = { workspace = true }
 
 [build-system]
 requires = ["hatchling"]
