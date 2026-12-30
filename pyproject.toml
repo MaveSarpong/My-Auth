@@ -3,10 +3,10 @@ name = "myauth-workspace"
 version = "0.0.0"
 description = "Workspace root. Not published; see packages/."
 requires-python = ">=3.12"
-dependencies = ["myauth-config", "myauth-cli"]
+dependencies = ["myauth-config", "myauth-cli", "myauth-db", "myauth-server"]
 
 [dependency-groups]
-dev = ["mypy", "pytest", "ruff", "types-PyYAML"]
+dev = ["httpx", "mypy", "pytest", "pytest-asyncio", "pytest-xdist", "ruff", "types-PyYAML"]
 
 [tool.uv]
 package = false
@@ -17,10 +17,14 @@ members = ["packages/*"]
 [tool.uv.sources]
 myauth-config = { workspace = true }
 myauth-cli = { workspace = true }
+myauth-db = { workspace = true }
+myauth-server = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = ["packages"]
-addopts = "--import-mode=importlib"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+addopts = "--import-mode=importlib -n 2"
 
 [tool.ruff]
 line-length = 100
@@ -33,4 +37,8 @@ select = ["E", "F", "I", "UP", "B", "S", "ASYNC"]
 
 [tool.mypy]
 strict = true
-packages = ["myauth_config", "myauth_cli"]
+packages = ["myauth_config", "myauth_cli", "myauth_db", "myauth_server"]
+
+[[tool.mypy.overrides]]
+module = "asyncpg.*"
+ignore_missing_imports = true
