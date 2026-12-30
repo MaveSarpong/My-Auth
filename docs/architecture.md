@@ -4,8 +4,9 @@ An auth service where each project (tenant) keeps its users in its own database.
 A project describes itself in `auth.yaml`, and its backend verifies tokens
 locally with an SDK. "myauth" is a working name.
 
-Status: one self-hosted project works end to end with email and password. The
-SDK, hosted mode, rate limits and OAuth are still the plan. See the build order.
+Status: one self-hosted project works end to end with email and password, and apps
+can verify its tokens with the Python SDK. Hosted mode, rate limits and OAuth are
+still the plan. See the build order.
 
 ## Shape
 
@@ -29,7 +30,7 @@ keep working until their access token expires; only login and refresh fail.
 | `packages/cli` | `init`, `validate`, `migrate`; later `doctor` | built |
 | `packages/db` | Migrations and queries for a tenant's database | built |
 | `packages/server` | FastAPI: register, login, refresh, logout, JWKS | self-hosted mode built |
-| `packages/sdk-python` | ASGI middleware that verifies tokens locally | next |
+| `packages/sdk-python` | ASGI middleware that verifies tokens locally | built |
 | `loadtest` | k6 scenarios and recorded results | after hosted mode |
 
 ## What lives where
@@ -110,7 +111,7 @@ Problems in `Rate Limit API` that must not come along:
 1. **Config contract and CLI basics.** Done.
 2. **One tenant, end to end.** Server in self-hosted mode with `migrate`, register,
    login, refresh, logout and JWKS, tested against real Postgres. Done.
-3. **Python SDK** and a small demo app.
+3. **Python SDK** and a small demo app (`examples/notes_app.py`). Done.
    Before any public use, the server also needs: rate limits and account lockout,
    email verification and password reset, signing key rotation, and cleanup of
    expired sessions.

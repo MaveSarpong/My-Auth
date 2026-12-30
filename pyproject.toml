@@ -3,7 +3,7 @@ name = "myauth-workspace"
 version = "0.0.0"
 description = "Workspace root. Not published; see packages/."
 requires-python = ">=3.12"
-dependencies = ["myauth-config", "myauth-cli", "myauth-db", "myauth-server"]
+dependencies = ["myauth-config", "myauth-cli", "myauth-db", "myauth-sdk", "myauth-server"]
 
 [dependency-groups]
 dev = ["httpx", "mypy", "pytest", "pytest-asyncio", "pytest-xdist", "ruff", "types-PyYAML"]
@@ -18,6 +18,7 @@ members = ["packages/*"]
 myauth-config = { workspace = true }
 myauth-cli = { workspace = true }
 myauth-db = { workspace = true }
+myauth-sdk = { workspace = true }
 myauth-server = { workspace = true }
 
 [tool.pytest.ini_options]
@@ -37,7 +38,7 @@ select = ["E", "F", "I", "UP", "B", "S", "ASYNC"]
 
 [tool.mypy]
 strict = true
-packages = ["myauth_config", "myauth_cli", "myauth_db", "myauth_server"]
+packages = ["myauth_config", "myauth_cli", "myauth_db", "myauth_sdk", "myauth_server"]
 
 [[tool.mypy.overrides]]
 module = "asyncpg.*"

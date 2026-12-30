@@ -31,6 +31,26 @@ uv run myauth-server run        # http://localhost:8000, API docs at /docs
 | `POST /logout` | `refresh_token` |
 | `GET /.well-known/jwks.json` | |
 
+## Protect an app
+
+```python
+from myauth_sdk import AuthMiddleware, Verifier
+
+verifier = Verifier(issuer="http://localhost:8000", project="my-app")
+app.add_middleware(AuthMiddleware, verifier=verifier, public=["/"])
+```
+
+`issuer` must equal the server's `--issuer`, and `project` the name in `auth.yaml`.
+Every path not listed in `public` now needs an `Authorization: Bearer` access token,
+and the signed-in user's ID is `request.state.user.id`. Tokens are checked inside
+your app, so the auth server is not called on each request.
+
+- Use an `https` issuer in production. The app trusts whatever keys that URL returns.
+- If browsers on another domain call your app, add `CORSMiddleware` after
+  `AuthMiddleware`, so that preflight requests are answered first.
+
+Full example: [examples/notes_app.py](examples/notes_app.py).
+
 ## Checks
 
 Tests need Docker. They create and drop their own databases.
@@ -38,7 +58,7 @@ Tests need Docker. They create and drop their own databases.
 ```
 docker compose up -d --wait
 uv run pytest
-uv run ruff check packages
-uv run ruff format --check packages
+uv run ruff check packages examples
+uv run ruff format --check packages examples
 uv run mypy
 ```
