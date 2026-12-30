@@ -1,0 +1,49 @@
+import os
+import re
+from typing import Any
+
+import asyncpg
+from myauth_config import AuthConfig
+
+
+class SetupError(Exception):
+    """The tenant's database cannot be used yet. `problems` says why, one per line."""
+
+    def __init__(self, problems: list[str]) -> None:
+        super().__init__("; ".join(problems))
+        self.problems = problems
+
+
+def database_url(config: AuthConfig) -> str:
+    """Read the connection string named by `url_env` from this process's environment.
+
+    Only for the CLI and self-hosted mode. A hosted server must never call this:
+    a tenant could name another tenant's variable.
+    """
+    name = config.database.url_env
+    url = os.environ.get(name)
+    if not url:
+        raise SetupError([f"environment variable {name} is not set"])
+    # Accept SQLAlchemy-style URLs such as postgresql+asyncpg://
+    return re.sub(r"^(postgres(?:ql)?)\+\w+://", r"\1://", url)
+
+
+async def _connect(*args: Any, **kwargs: Any) -> Any:
+    try:
+        return await asyncpg.connect(*args, **kwargs)
+    except asyncpg.PostgresError as exc:
+        # Postgres has many ways to refuse a connection. Callers need only one:
+        # the database is unavailable, as opposed to a query being wrong.
+        raise ConnectionError("the database refused the connection") from exc
+
+
+async def open_pool(url: str, max_size: int = 10) -> Any:
+    try:
+        return await asyncpg.create_pool(
+            url, connect=_connect, min_size=1, max_size=max_size, timeout=5, command_timeout=5
+        )
+    except (OSError, ValueError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+        # Only the type: driver messages can quote parts of the connection string.
+        raise SetupError(
+            [f"could not connect to the database ({type(exc.__cause__ or exc).__name__})"]
+        ) from None
