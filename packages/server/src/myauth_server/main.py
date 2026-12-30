@@ -25,10 +25,19 @@ def keygen(path: Path) -> int:
     return 0
 
 
+def _redis_url() -> str:
+    url = os.environ.get("REDIS_URL")
+    if not url:
+        raise SetupError(["environment variable REDIS_URL is not set (needed for rate limits)"])
+    if not url.startswith(("redis://", "rediss://")):
+        raise SetupError(["REDIS_URL must start with redis:// or rediss://"])
+    return url
+
+
 def run(config_path: Path, key_path: Path, issuer: str, host: str, port: int) -> int:
     try:
         config = load_config(config_path)
-        app = create_app(config, database_url(config), key_path.read_bytes(), issuer)
+        app = create_app(config, database_url(config), _redis_url(), key_path.read_bytes(), issuer)
     except (ConfigError, SetupError) as exc:
         for problem in exc.problems:
             print(f"  - {problem}", file=sys.stderr)

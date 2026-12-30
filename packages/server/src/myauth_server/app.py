@@ -5,7 +5,7 @@ from datetime import timedelta
 from typing import Annotated, Any
 
 import asyncpg
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from myauth_config import AuthConfig
@@ -19,7 +19,15 @@ from myauth_db import (
     pending_migrations,
 )
 from pydantic import BaseModel, EmailStr, Field
+from redis.asyncio import Redis
 
+from myauth_server.limits import (
+    PER_ADDRESS,
+    PER_EMAIL,
+    Limiter,
+    TooManyAttempts,
+    address_group,
+)
 from myauth_server.passwords import Busy, Passwords, needs_upgrade
 from myauth_server.tokens import TokenSigner
 
@@ -54,12 +62,16 @@ class TokenPair(BaseModel):
     expires_in: int
 
 
-def create_app(config: AuthConfig, database_url: str, key_pem: bytes, issuer: str) -> FastAPI:
+def create_app(
+    config: AuthConfig, database_url: str, redis_url: str, key_pem: bytes, issuer: str
+) -> FastAPI:
     """Self-hosted mode: one tenant, fixed for the life of the process."""
     signer = TokenSigner(
         key_pem, issuer, config.project, timedelta(minutes=config.tokens.access_ttl_minutes)
     )
     passwords = Passwords()
+    redis = Redis.from_url(redis_url, socket_timeout=0.5, socket_connect_timeout=0.5)
+    limiter = Limiter(redis, config.project)
     store: Store  # set at startup, once the database has been checked
 
     @asynccontextmanager
@@ -75,6 +87,7 @@ def create_app(config: AuthConfig, database_url: str, key_pem: bytes, issuer: st
             yield
         finally:
             passwords.close()
+            await redis.aclose()
             await pool.close()
 
     app = FastAPI(title="myauth", lifespan=lifespan)
@@ -84,6 +97,14 @@ def create_app(config: AuthConfig, database_url: str, key_pem: bytes, issuer: st
         # The default response echoes the input, which here includes passwords.
         detail = [{"field": e["loc"][-1], "message": e["msg"]} for e in exc.errors()]
         return JSONResponse({"detail": detail}, status_code=422)
+
+    @app.exception_handler(TooManyAttempts)
+    async def too_many_attempts(_: Request, exc: TooManyAttempts) -> JSONResponse:
+        return JSONResponse(
+            {"detail": "Too many attempts. Try again later"},
+            status_code=429,
+            headers={"Retry-After": str(exc.retry_after)},
+        )
 
     async def unavailable(_: Request, exc: Exception) -> JSONResponse:
         logger.warning("request refused: %s", type(exc).__name__)
@@ -109,9 +130,13 @@ def create_app(config: AuthConfig, database_url: str, key_pem: bytes, issuer: st
             expires_in=signer.ttl_seconds,
         )
 
+    async def limit_address(request: Request) -> None:
+        host = request.client.host if request.client else "unknown"
+        await limiter.count(PER_ADDRESS, address_group(host))
+
     if config.auth.password:
 
-        @app.post("/register", status_code=201)
+        @app.post("/register", status_code=201, dependencies=[Depends(limit_address)])
         async def register(body: Registration) -> Registered:
             try:
                 user_id = await store.create_user(body.email, await passwords.hash(body.password))
@@ -119,14 +144,17 @@ def create_app(config: AuthConfig, database_url: str, key_pem: bytes, issuer: st
                 raise HTTPException(409, "Email already registered") from None
             return Registered(id=user_id)
 
-        @app.post("/login")
+        @app.post("/login", dependencies=[Depends(limit_address)])
         async def login(body: Credentials, response: Response) -> TokenPair:
+            # Counted before checking, so parallel guesses cannot slip through.
+            await limiter.count(PER_EMAIL, body.email)
             user = await store.find_user_by_email(body.email)
             stored = user.password_hash if user else None
             correct = await passwords.verify(body.password, stored)
             # One answer for every failure, so callers cannot probe for accounts.
             if not correct or user is None or stored is None or not user.is_active:
                 raise HTTPException(401, "Invalid email or password")
+            await limiter.clear(PER_EMAIL, body.email)
             if needs_upgrade(stored):
                 upgraded = await passwords.hash(body.password)
                 await store.replace_password_hash(user.id, stored, upgraded)

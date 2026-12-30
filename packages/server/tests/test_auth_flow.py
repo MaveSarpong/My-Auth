@@ -10,6 +10,7 @@ from httpx import ASGITransport, AsyncClient, Response
 from myauth_config import parse_config
 from myauth_db import SetupError, migrate
 from myauth_server.app import create_app
+from myauth_server.limits import address_group
 from myauth_server.tokens import generate_key
 
 ISSUER = "https://auth.example.com"
@@ -25,8 +26,10 @@ async def db(database: str) -> AsyncIterator[Any]:
 
 
 @pytest.fixture
-async def client(database: str, db: Any, config_text: str) -> AsyncIterator[AsyncClient]:
-    app = create_app(parse_config(config_text), database, generate_key(), ISSUER)
+async def client(
+    database: str, db: Any, config_text: str, redis_url: str
+) -> AsyncIterator[AsyncClient]:
+    app = create_app(parse_config(config_text), database, redis_url, generate_key(), ISSUER)
     async with (
         app.router.lifespan_context(app),
         AsyncClient(
@@ -166,7 +169,7 @@ async def test_malformed_input_is_a_client_error(client: AsyncClient) -> None:
 
 
 async def test_server_works_with_uuid_ids_that_have_no_default(
-    empty_database: str, config_text: str
+    empty_database: str, config_text: str, redis_url: str
 ) -> None:
     conn = await asyncpg.connect(empty_database)
     await conn.execute(
@@ -175,7 +178,7 @@ async def test_server_works_with_uuid_ids_that_have_no_default(
     )
     await migrate(conn)
     await conn.close()
-    app = create_app(parse_config(config_text), empty_database, generate_key(), ISSUER)
+    app = create_app(parse_config(config_text), empty_database, redis_url, generate_key(), ISSUER)
     async with (
         app.router.lifespan_context(app),
         AsyncClient(transport=ASGITransport(app), base_url="http://test") as http,
@@ -184,8 +187,10 @@ async def test_server_works_with_uuid_ids_that_have_no_default(
         assert (await refresh(http, token)).status_code == 200
 
 
-async def test_server_refuses_to_start_before_migration(database: str, config_text: str) -> None:
-    app = create_app(parse_config(config_text), database, generate_key(), ISSUER)
+async def test_server_refuses_to_start_before_migration(
+    database: str, config_text: str, redis_url: str
+) -> None:
+    app = create_app(parse_config(config_text), database, redis_url, generate_key(), ISSUER)
     with pytest.raises(SetupError, match="myauth migrate"):
         async with app.router.lifespan_context(app):
             pass
@@ -202,3 +207,51 @@ async def test_losing_the_database_is_a_retryable_error(client: AsyncClient, dat
         response = await client.post("/login", json=USER)
         assert response.status_code == 503
         assert response.headers["retry-after"] == "1"
+
+
+async def test_guessing_locks_the_email_and_hides_whether_it_exists(client: AsyncClient) -> None:
+    await sign_in(client)
+    for email in (USER["email"], "nobody@example.com"):
+        guess = {"email": email, "password": "wrong"}
+        # All at once: parallel guesses must not get past the limit either.
+        responses = await asyncio.gather(*(client.post("/login", json=guess) for _ in range(12)))
+        assert sorted(r.status_code for r in responses) == [401] * 10 + [429] * 2
+        locked = await client.post("/login", json={**USER, "email": email.upper()})
+        assert locked.status_code == 429
+        assert 0 < int(locked.headers["retry-after"]) <= 900
+
+
+async def test_successful_login_resets_the_count(client: AsyncClient) -> None:
+    await sign_in(client)
+    for _ in range(2):
+        for _ in range(9):
+            await client.post("/login", json={**USER, "password": "wrong"})
+        assert (await client.post("/login", json=USER)).status_code == 200
+
+
+async def test_one_address_cannot_keep_trying_different_emails(client: AsyncClient) -> None:
+    statuses = []
+    for n in range(32):
+        guess = {"email": f"{n}@example.com", "password": "wrong"}
+        statuses.append((await client.post("/login", json=guess)).status_code)
+    assert statuses == [401] * 30 + [429] * 2
+    assert (await client.get("/health")).status_code == 200
+
+
+async def test_login_still_works_without_redis(
+    database: str, db: Any, config_text: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    dead_redis = "redis://127.0.0.1:1"
+    app = create_app(parse_config(config_text), database, dead_redis, generate_key(), ISSUER)
+    async with (
+        app.router.lifespan_context(app),
+        AsyncClient(transport=ASGITransport(app), base_url="http://test") as http,
+    ):
+        await sign_in(http)
+    assert "rate limits are OFF" in caplog.text
+
+
+def test_ipv6_neighbours_share_a_limit() -> None:
+    assert address_group("2001:db8::1") == address_group("2001:db8::ffff")
+    assert address_group("2001:db8::1") != address_group("2001:db8:0:1::1")
+    assert address_group("203.0.113.5") == "203.0.113.5"
