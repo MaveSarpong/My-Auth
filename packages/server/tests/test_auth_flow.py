@@ -255,3 +255,30 @@ def test_ipv6_neighbours_share_a_limit() -> None:
     assert address_group("2001:db8::1") == address_group("2001:db8::ffff")
     assert address_group("2001:db8::1") != address_group("2001:db8:0:1::1")
     assert address_group("203.0.113.5") == "203.0.113.5"
+
+
+async def test_browsers_may_log_in_only_from_listed_sites(client: AsyncClient) -> None:
+    async def preflight(origin: str) -> Response:
+        headers = {
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        }
+        return await client.options("/login", headers=headers)
+
+    allowed = await preflight("https://shop.example.com")
+    assert allowed.status_code == 200
+    assert allowed.headers["access-control-allow-origin"] == "https://shop.example.com"
+
+    refused = await preflight("https://evil.example.com")
+    assert refused.status_code == 400
+    assert "access-control-allow-origin" not in refused.headers
+
+
+async def test_pages_can_read_a_lockout(client: AsyncClient) -> None:
+    headers = {"Origin": "https://shop.example.com"}
+    for _ in range(11):
+        response = await client.post("/login", json=USER, headers=headers)
+    assert response.status_code == 429
+    assert response.headers["access-control-allow-origin"] == "https://shop.example.com"
+    assert response.headers["access-control-expose-headers"] == "Retry-After"

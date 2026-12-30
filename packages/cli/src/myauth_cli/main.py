@@ -39,6 +39,10 @@ auth:
 tokens:
   access_ttl_minutes: 10       # also how long a revoked session can linger
   refresh_ttl_days: 30
+
+# Websites whose pages may log in from the browser. Not needed for the same domain.
+allowed_origins:
+  - http://localhost:3000
 """
 
 

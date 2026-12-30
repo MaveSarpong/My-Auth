@@ -3,7 +3,7 @@
 What we chose, why, what it costs, and what we expect to happen because of it.
 [architecture.md](architecture.md) describes the system itself.
 
-Each decision is marked **Built**, **Planned** or **Proposed** (not agreed yet).
+Each decision is marked **Built** or **Planned**.
 "Expected" lines are predictions until a load test confirms them. Measurements come
 from a 4-core, 8 GB development laptop, so they show scale, not production capacity.
 
@@ -22,7 +22,7 @@ from a 4-core, 8 GB development laptop, so they show scale, not production capac
 | 9 | Keep logins working when Redis is down | No limits during that time | Built |
 | 10 | Isolate tenants from each other | More limits to tune | Mostly planned |
 | 11 | Python first | Slower token checks than Go or Rust | Built |
-| 12 | List browser origins in `auth.yaml` | One more setting per project | Proposed |
+| 12 | List browser origins in `auth.yaml` | One more setting per project | Built |
 
 ## Decisions
 
@@ -171,16 +171,19 @@ per email.
   compiled code and slow on purpose. Token checking is the likelier candidate, since
   it runs on every request. The 0.4 ms above is the figure to beat.
 
-### 12. List browser origins in `auth.yaml` (proposed)
+### 12. List browser origins in `auth.yaml`
 
 Browsers block a page from calling an auth server on another domain unless that
-server allows it (CORS). The server would do the enforcing; the list of domains would
-be a setting for each project.
+server allows it (CORS). The server does the enforcing; the list of domains,
+`allowed_origins`, is a setting for each project.
 
 - **Why:** adding a project or domain should not mean editing server code.
-- **Expected:** without this, frontends on another domain cannot log in directly. In
-  hosted mode the list must be looked up per project, so that one project's site
-  cannot call another's login.
+- **Rules:** an empty list allows no other domains. `*` is rejected, and so is `http`
+  except on localhost, because such pages can be altered on their way to the user.
+- **Trade-off:** wildcards such as `*.example.com` are not supported, so every
+  preview or staging domain must be listed.
+- **Expected:** in hosted mode the list must be looked up per project, so that one
+  project's site cannot call another's login.
 - **Limits:** this only affects browsers. Scripts ignore it, so it does not replace
   the login limits.
 

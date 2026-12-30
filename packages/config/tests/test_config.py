@@ -103,3 +103,27 @@ def test_non_mapping_documents_are_rejected(text: str) -> None:
 def test_missing_file(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="does not exist"):
         load_config(tmp_path / "auth.yaml")
+
+
+def test_origins_default_to_none_and_accept_real_sites() -> None:
+    assert parse_config(yaml.safe_dump(VALID)).allowed_origins == []
+    origins = ["https://shop.example.com", "https://shop.example.com:8443", "http://localhost:3000"]
+    assert parse_with("allowed_origins", origins).allowed_origins == origins
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "*",
+        "null",
+        "shop.example.com",
+        "https://*.example.com",
+        "https://shop.example.com/",
+        "https://Shop.example.com",
+        "http://shop.example.com",
+        "http://localhost.evil.com",
+    ],
+)
+def test_unsafe_or_unusable_origins_are_rejected(origin: str) -> None:
+    with pytest.raises(ConfigError, match="allowed_origins.0: must look like"):
+        parse_with("allowed_origins", [origin])

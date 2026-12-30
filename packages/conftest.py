@@ -29,6 +29,7 @@ database: {type: postgres, url_env: DEMO_DATABASE_URL}
 users:
   table: app_users
   fields: {id: user_id, email: email_address, password_hash: pwd_hash, is_active: active}
+allowed_origins: [https://shop.example.com]
 """
 
 

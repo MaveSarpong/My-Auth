@@ -37,6 +37,9 @@ wrong passwords in 15 minutes for one email. If the server sits behind a proxy, 
 `FORWARDED_ALLOW_IPS` to the proxy's address. Otherwise every user appears to share
 one address, and they will hit the limit together.
 
+If your frontend is on another domain, list it under `allowed_origins` in `auth.yaml`,
+or browsers will block its calls to the auth server.
+
 ## Protect an app
 
 ```python

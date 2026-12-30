@@ -12,6 +12,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validat
 
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")  # 63 is Postgres' length limit
 _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
+_ORIGIN = re.compile(r"(https://[a-z0-9.-]+|http://(localhost|127\.0\.0\.1))(:[0-9]+)?")
 _PROJECT = re.compile(r"[a-z][a-z0-9-]{1,38}[a-z0-9]")
 
 
@@ -39,8 +40,18 @@ def _check_project(value: str) -> str:
     return value
 
 
+def _check_origin(value: str) -> str:
+    if not _ORIGIN.fullmatch(value):
+        raise ValueError(
+            "must look like https://shop.example.com, in lowercase with no path or trailing "
+            "slash. http is only allowed for localhost, and * is not allowed"
+        )
+    return value
+
+
 Identifier = Annotated[str, AfterValidator(_check_identifier)]
 EnvName = Annotated[str, AfterValidator(_check_env_name)]
+Origin = Annotated[str, AfterValidator(_check_origin)]
 ProjectSlug = Annotated[str, AfterValidator(_check_project)]
 
 
@@ -102,6 +113,8 @@ class AuthConfig(_Section):
     users: Users
     auth: Auth = Auth()
     tokens: Tokens = Tokens()
+    # Websites whose pages may call the auth server from a browser (CORS).
+    allowed_origins: list[Origin] = []
 
     @model_validator(mode="after")
     def _login_methods_are_usable(self) -> Self:
