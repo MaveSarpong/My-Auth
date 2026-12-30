@@ -4,8 +4,8 @@ An auth service where each project (tenant) keeps its users in its own database.
 A project describes itself in `auth.yaml`, and its backend verifies tokens
 locally with an SDK. "myauth" is a working name.
 
-Status: the config contract and `myauth init` / `myauth validate` exist.
-Everything else here is the plan.
+Status: one self-hosted project works end to end with email and password. The
+SDK, hosted mode, rate limits and OAuth are still the plan. See the build order.
 
 ## Shape
 
@@ -26,10 +26,11 @@ keep working until their access token expires; only login and refresh fail.
 | Path | Purpose | State |
 |---|---|---|
 | `packages/config` | The `auth.yaml` contract, shared by everything | built |
-| `packages/cli` | `init`, `validate`; later `migrate`, `doctor` | first two built |
-| `packages/server` | FastAPI: login, refresh, JWKS, tenant registry | next |
-| `packages/sdk-python` | ASGI middleware that verifies tokens locally | after server |
-| `loadtest` | k6 scenarios and recorded results | after server |
+| `packages/cli` | `init`, `validate`, `migrate`; later `doctor` | built |
+| `packages/db` | Migrations and queries for a tenant's database | built |
+| `packages/server` | FastAPI: register, login, refresh, logout, JWKS | self-hosted mode built |
+| `packages/sdk-python` | ASGI middleware that verifies tokens locally | next |
+| `loadtest` | k6 scenarios and recorded results | after hosted mode |
 
 ## What lives where
 
@@ -74,10 +75,11 @@ default). Instant revocation would need a network check on every request.
 **5. One slow tenant must not hurt the others.** Connection pools are created on
 first use, small, closed when idle, and capped in total. Every tenant has a
 connection timeout, a query timeout and a limit on concurrent work. Past that
-limit its requests fail fast.
+limit its requests fail fast. Built so far: the timeouts and a capped pool.
 
 **6. Password hashing runs in a bounded worker pool.** New hashes use Argon2id.
-Existing bcrypt hashes still verify and are upgraded at next login.
+Existing bcrypt hashes still verify and are upgraded at next login. When the queue
+is full or memory runs out, the answer is 503, never "wrong password".
 
 **7. Python first.** Another language comes in only when a load test shows which
 part needs it.
@@ -107,8 +109,11 @@ Problems in `Rate Limit API` that must not come along:
 
 1. **Config contract and CLI basics.** Done.
 2. **One tenant, end to end.** Server in self-hosted mode with `migrate`, register,
-   login, refresh, logout and JWKS, tested against real Postgres.
+   login, refresh, logout and JWKS, tested against real Postgres. Done.
 3. **Python SDK** and a small demo app.
+   Before any public use, the server also needs: rate limits and account lockout,
+   email verification and password reset, signing key rotation, and cleanup of
+   expired sessions.
 4. **Hosted mode.** Tenant registry, encrypted credentials, pool manager.
 5. **Break it.** Record throughput and p99 latency, then repeat with one tenant's
    database made slow. Target: other tenants' p99 barely moves.
