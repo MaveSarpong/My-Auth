@@ -8,7 +8,9 @@ import uvicorn
 from myauth_config import ConfigError, load_config
 from myauth_db import SetupError, database_url
 
+from myauth_server.admin import add_commands, run_tenants
 from myauth_server.app import create_app
+from myauth_server.encryption import new_encryption_key
 from myauth_server.tokens import generate_key
 
 
@@ -63,7 +65,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_parser.add_argument("--host", default="127.0.0.1")
     run_parser.add_argument("--port", type=int, default=8000)
 
+    commands.add_parser("new-encryption-key", help="print a key for MYAUTH_ENCRYPTION_KEY")
+    add_commands(commands)
+
     args = parser.parse_args(argv)
+    if args.command == "tenants":
+        return run_tenants(args)
+    if args.command == "new-encryption-key":
+        print(new_encryption_key())
+        return 0
     if args.command == "keygen":
         return keygen(args.path)
     issuer = args.issuer or f"http://localhost:{args.port}"
