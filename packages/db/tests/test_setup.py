@@ -3,7 +3,15 @@ import asyncio
 import asyncpg
 import pytest
 from myauth_config import parse_config
-from myauth_db import SetupError, database_url, inspect_users_table, migrate, pending_migrations
+from myauth_db import (
+    SetupError,
+    connection,
+    database_url,
+    inspect_users_table,
+    migrate,
+    open_pool,
+    pending_migrations,
+)
 
 
 async def test_migrate_is_repeatable_and_safe_to_run_twice_at_once(database: str) -> None:
@@ -52,3 +60,18 @@ def test_database_url(config_text: str, monkeypatch: pytest.MonkeyPatch) -> None
         database_url(config)
     monkeypatch.setenv("DEMO_DATABASE_URL", "postgresql+asyncpg://u:p@h/d")
     assert database_url(config) == "postgresql://u:p@h/d"
+
+
+async def test_idle_connections_close_and_reopen(
+    database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(connection, "IDLE_SECONDS", 0.2)
+    pool = await open_pool(database)
+    try:
+        assert await pool.fetchval("SELECT 1") == 1
+        assert pool.get_size() == 1
+        await asyncio.sleep(0.6)
+        assert pool.get_size() == 0
+        assert await pool.fetchval("SELECT 1") == 1
+    finally:
+        await pool.close()

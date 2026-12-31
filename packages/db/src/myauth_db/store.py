@@ -15,6 +15,8 @@ import asyncpg
 
 from myauth_db.users_table import UsersTable
 
+ACQUIRE_SECONDS = 2
+
 
 class DuplicateEmail(Exception):
     pass
@@ -45,20 +47,26 @@ class Store:
         self._users = users
         self._refresh_ttl = refresh_ttl
 
+    def _connection(self) -> Any:
+        """All queries go through here. If every connection is stuck, for example
+        because the database is frozen, callers fail soon instead of piling up."""
+        return self._pool.acquire(timeout=ACQUIRE_SECONDS)
+
     async def find_user_by_email(self, email: str) -> User | None:
         u = self._users
         # We store lowercase, but existing rows may be mixed case. Trying both
         # spellings keeps the tenant's plain index on email usable.
-        row = await self._pool.fetchrow(
-            f"""
-            SELECT {u.id}::text AS id, {u.password_hash or "NULL"} AS password_hash,
-                   {f"coalesce({u.is_active}, false)" if u.is_active else "true"} AS is_active
-            FROM {u.table} WHERE {u.email} = ANY($1::text[])
-            ORDER BY {u.email} = $2::text DESC LIMIT 1
-            """,  # noqa: S608
-            [email, email.lower()],
-            email,
-        )
+        async with self._connection() as conn:
+            row = await conn.fetchrow(
+                f"""
+                SELECT {u.id}::text AS id, {u.password_hash or "NULL"} AS password_hash,
+                       {f"coalesce({u.is_active}, false)" if u.is_active else "true"} AS is_active
+                FROM {u.table} WHERE {u.email} = ANY($1::text[])
+                ORDER BY {u.email} = $2::text DESC LIMIT 1
+                """,  # noqa: S608
+                [email, email.lower()],
+                email,
+            )
         return User(**row) if row else None
 
     async def create_user(self, email: str, password_hash: str) -> str:
@@ -76,11 +84,12 @@ class Store:
             values[u.is_active] = True
         placeholders = ", ".join(f"${n}" for n in range(1, len(values) + 1))
         try:
-            user_id: str = await self._pool.fetchval(
-                f"INSERT INTO {u.table} ({', '.join(values)}) VALUES ({placeholders}) "  # noqa: S608
-                f"RETURNING {u.id}::text",
-                *values.values(),
-            )
+            async with self._connection() as conn:
+                user_id: str = await conn.fetchval(
+                    f"INSERT INTO {u.table} ({', '.join(values)}) VALUES ({placeholders}) "  # noqa: S608
+                    f"RETURNING {u.id}::text",
+                    *values.values(),
+                )
         except asyncpg.UniqueViolationError:
             raise DuplicateEmail from None
         return user_id
@@ -88,16 +97,17 @@ class Store:
     async def replace_password_hash(self, user_id: str, old: str, new: str) -> None:
         """Does nothing if the password changed since `old` was read."""
         u = self._users
-        await self._pool.execute(
-            f"UPDATE {u.table} SET {u.password_hash} = $1 "  # noqa: S608
-            f"WHERE {u.id} = $2::text::{u.id_type} AND {u.password_hash} = $3",
-            new,
-            user_id,
-            old,
-        )
+        async with self._connection() as conn:
+            await conn.execute(
+                f"UPDATE {u.table} SET {u.password_hash} = $1 "  # noqa: S608
+                f"WHERE {u.id} = $2::text::{u.id_type} AND {u.password_hash} = $3",
+                new,
+                user_id,
+                old,
+            )
 
     async def start_session(self, user_id: str) -> Session:
-        async with self._pool.acquire(timeout=5) as conn, conn.transaction():
+        async with self._connection() as conn, conn.transaction():
             session_id = await conn.fetchval(
                 "INSERT INTO myauth.sessions (user_id, expires_at) "
                 "VALUES ($1, now() + $2::interval) RETURNING id::text",
@@ -114,7 +124,7 @@ class Store:
         cannot both win. The loser looks like token theft and ends the session.
         """
         digest = _digest(refresh_token)
-        async with self._pool.acquire(timeout=5) as conn, conn.transaction():
+        async with self._connection() as conn, conn.transaction():
             row = await conn.fetchrow(
                 """
                 UPDATE myauth.refresh_tokens t SET used_at = now() FROM myauth.sessions s
@@ -137,7 +147,8 @@ class Store:
         return Session(row["id"], row["user_id"], token)
 
     async def end_session(self, refresh_token: str) -> None:
-        await self._revoke(self._pool, _digest(refresh_token))
+        async with self._connection() as conn:
+            await self._revoke(conn, _digest(refresh_token))
 
     async def _is_active(self, conn: Any, user_id: str) -> bool:
         u = self._users

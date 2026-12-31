@@ -113,7 +113,8 @@ def project_app(
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
     """The login endpoints for one project."""
-    app = FastAPI(title=f"myauth: {project.config.project}", lifespan=lifespan)
+    name = project.config.project
+    app = FastAPI(title=f"myauth: {name}", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=project.config.allowed_origins,
@@ -141,7 +142,9 @@ def project_app(
         async def register(body: Registration) -> Registered:
             store = await project.store()
             try:
-                user_id = await store.create_user(body.email, await passwords.hash(body.password))
+                user_id = await store.create_user(
+                    body.email, await passwords.hash(name, body.password)
+                )
             except DuplicateEmail:
                 raise HTTPException(409, "Email already registered") from None
             return Registered(id=user_id)
@@ -153,13 +156,13 @@ def project_app(
             store = await project.store()
             user = await store.find_user_by_email(body.email)
             stored = user.password_hash if user else None
-            correct = await passwords.verify(body.password, stored)
+            correct = await passwords.verify(name, body.password, stored)
             # One answer for every failure, so callers cannot probe for accounts.
             if not correct or user is None or stored is None or not user.is_active:
                 raise HTTPException(401, "Invalid email or password")
             await project.limiter.clear(PER_EMAIL, body.email)
             if needs_upgrade(stored):
-                upgraded = await passwords.hash(body.password)
+                upgraded = await passwords.hash(name, body.password)
                 await store.replace_password_hash(user.id, stored, upgraded)
             return token_pair(await store.start_session(user.id), response)
 

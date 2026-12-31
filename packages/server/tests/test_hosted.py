@@ -7,7 +7,7 @@ import httpx
 import pytest
 from httpx import ASGITransport, AsyncClient
 from myauth_config import parse_config
-from myauth_db import migrate
+from myauth_db import migrate, store
 from myauth_sdk import InvalidToken, Verifier
 from myauth_server import hosted
 from myauth_server.encryption import Encryption, new_encryption_key
@@ -188,3 +188,18 @@ async def test_simultaneous_first_requests_open_one_pool(
     )
     assert {response.status_code for response in responses} == {401}
     assert opened == 1
+
+
+async def test_a_frozen_database_fails_soon_instead_of_piling_up(
+    server: Server, database: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await server.sign_in("shop-app")
+    monkeypatch.setattr(store, "ACQUIRE_SECONDS", 0.2)
+    conn = await asyncpg.connect(database)
+    async with conn.transaction():
+        await conn.execute("LOCK TABLE app_users IN ACCESS EXCLUSIVE MODE")
+        async with asyncio.timeout(8):  # one query timeout (5s), not one after another
+            responses = await asyncio.gather(*(server.post("shop-app", "login") for _ in range(9)))
+    await conn.close()
+    assert {response.status_code for response in responses} == {503}
+    assert (await server.post("shop-app", "login", {**USER, "email": "b@c.d"})).status_code == 401

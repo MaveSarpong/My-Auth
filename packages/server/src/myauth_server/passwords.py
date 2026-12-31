@@ -1,5 +1,6 @@
 import asyncio
 import os
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -52,30 +53,62 @@ def needs_upgrade(stored: str) -> bool:
 
 
 class Passwords:
-    """Runs slow hashing off the event loop, with a limit on how much can queue."""
+    """Runs slow hashing off the event loop, sharing the workers fairly.
 
-    def __init__(self, workers: int | None = None, max_pending: int | None = None) -> None:
+    When all workers are busy, projects take turns. A project flooded with logins
+    fills only its own queue, and the others wait for one turn, not for the flood.
+    """
+
+    def __init__(self, workers: int | None = None, max_waiting: int = 16) -> None:
         workers = workers or os.cpu_count() or 1
         self._executor = ThreadPoolExecutor(workers)
-        self._max_pending = max_pending or workers * 8
-        self._pending = 0
+        self._free = workers
+        self._max_waiting = max_waiting  # per project
+        # Only projects with someone waiting. The first one has the next turn.
+        self._queues: dict[str, deque[asyncio.Future[None]]] = {}
 
-    async def hash(self, password: str) -> str:
-        result: str = await self._run(_hash, password)
+    async def hash(self, project: str, password: str) -> str:
+        result: str = await self._run(project, _hash, password)
         return result
 
-    async def verify(self, password: str, stored: str | None) -> bool:
-        result: bool = await self._run(_verify, password, stored)
+    async def verify(self, project: str, password: str, stored: str | None) -> bool:
+        result: bool = await self._run(project, _verify, password, stored)
         return result
 
-    async def _run(self, work: Callable[..., Any], *args: str | None) -> Any:
-        if self._pending >= self._max_pending:
-            raise Busy
-        self._pending += 1
+    async def _run(self, project: str, work: Callable[..., Any], *args: str | None) -> Any:
+        await self._wait_for_turn(project)
         try:
             return await asyncio.get_running_loop().run_in_executor(self._executor, work, *args)
         finally:
-            self._pending -= 1
+            self._give_next_turn()
+
+    async def _wait_for_turn(self, project: str) -> None:
+        if self._free:
+            self._free -= 1
+            return
+        queue = self._queues.setdefault(project, deque())
+        if len(queue) >= self._max_waiting:
+            raise Busy
+        turn = asyncio.get_running_loop().create_future()
+        queue.append(turn)
+        try:
+            await turn
+        except asyncio.CancelledError:
+            if not turn.cancelled():  # the turn came just as the caller gave up
+                self._give_next_turn()
+            raise
+
+    def _give_next_turn(self) -> None:
+        while self._queues:
+            project = next(iter(self._queues))
+            queue = self._queues.pop(project)
+            turn = queue.popleft()
+            if queue:
+                self._queues[project] = queue  # back of the line
+            if not turn.done():  # skip callers that gave up
+                turn.set_result(None)
+                return
+        self._free += 1
 
     def close(self) -> None:
         self._executor.shutdown(wait=False, cancel_futures=True)

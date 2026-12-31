@@ -5,6 +5,8 @@ from typing import Any
 import asyncpg
 from myauth_config import AuthConfig
 
+IDLE_SECONDS = 60
+
 
 class SetupError(Exception):
     """The tenant's database cannot be used yet. `problems` says why, one per line."""
@@ -42,12 +44,29 @@ async def _connect(*args: Any, **kwargs: Any) -> Any:
 
 
 async def open_pool(url: str, max_size: int = 10) -> Any:
+    """Opens connections as needed and closes them again when idle.
+
+    Connects once right away, so that a wrong URL is noticed here.
+    """
     try:
-        return await asyncpg.create_pool(
-            url, connect=_connect, min_size=1, max_size=max_size, timeout=5, command_timeout=5
+        pool = await asyncpg.create_pool(
+            url,
+            connect=_connect,
+            min_size=0,
+            max_size=max_size,
+            max_inactive_connection_lifetime=IDLE_SECONDS,
+            timeout=5,
+            command_timeout=5,
         )
+        try:
+            async with pool.acquire():
+                pass
+        except BaseException:
+            pool.terminate()
+            raise
     except (OSError, ValueError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
         # Only the type: driver messages can quote parts of the connection string.
         raise SetupError(
             [f"could not connect to the database ({type(exc.__cause__ or exc).__name__})"]
         ) from None
+    return pool
