@@ -3,6 +3,7 @@
 Migrations only ever move forward. Never edit one that has shipped; append.
 """
 
+from collections.abc import Sequence
 from typing import Any
 
 MIGRATIONS: list[str] = [
@@ -30,32 +31,38 @@ MIGRATIONS: list[str] = [
 _LOCK_ID = 7239105518  # arbitrary; stops two migrate runs from overlapping
 
 
-async def _applied(conn: Any) -> int:
-    if await conn.fetchval("SELECT to_regclass('myauth.migrations')") is None:
+async def _applied(conn: Any, schema: str) -> int:
+    if await conn.fetchval("SELECT to_regclass($1)", f"{schema}.migrations") is None:
         return 0
-    count: int = await conn.fetchval("SELECT count(*) FROM myauth.migrations")
+    count: int = await conn.fetchval(f"SELECT count(*) FROM {schema}.migrations")  # noqa: S608
     return count
 
 
 async def pending_migrations(conn: Any) -> int:
-    return len(MIGRATIONS) - await _applied(conn)
+    return len(MIGRATIONS) - await _applied(conn, "myauth")
 
 
-async def migrate(conn: Any) -> int:
-    """Apply what is missing, all or nothing. Returns how many were applied."""
+async def migrate(conn: Any, migrations: Sequence[str] = MIGRATIONS, schema: str = "myauth") -> int:
+    """Apply what is missing, all or nothing. Returns how many were applied.
+
+    `schema` goes straight into SQL, so it must never come from a tenant.
+    """
     async with conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock($1)", _LOCK_ID)
         await conn.execute(
-            """
-            CREATE SCHEMA IF NOT EXISTS myauth;
-            CREATE TABLE IF NOT EXISTS myauth.migrations (
+            f"""
+            CREATE SCHEMA IF NOT EXISTS {schema};
+            CREATE TABLE IF NOT EXISTS {schema}.migrations (
                 version int PRIMARY KEY,
                 applied_at timestamptz NOT NULL DEFAULT now()
             );
             """
         )
-        done = await _applied(conn)
-        for version, sql in enumerate(MIGRATIONS[done:], start=done + 1):
+        done = await _applied(conn, schema)
+        for version, sql in enumerate(migrations[done:], start=done + 1):
             await conn.execute(sql)
-            await conn.execute("INSERT INTO myauth.migrations (version) VALUES ($1)", version)
-    return max(0, len(MIGRATIONS) - done)
+            await conn.execute(
+                f"INSERT INTO {schema}.migrations (version) VALUES ($1)",  # noqa: S608
+                version,
+            )
+    return max(0, len(migrations) - done)

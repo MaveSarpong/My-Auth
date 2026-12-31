@@ -6,6 +6,7 @@ from typing import Any
 from myauth_config import AuthConfig
 
 from myauth_db.connection import SetupError
+from myauth_db.migrations import pending_migrations
 
 ARGON2_HASH_LENGTH = 97
 
@@ -113,3 +114,10 @@ async def inspect_users_table(conn: Any, config: AuthConfig) -> UsersTable:
         email_verified=_quote(fields.email_verified) if fields.email_verified else None,
         is_active=_quote(fields.is_active) if fields.is_active else None,
     )
+
+
+async def check_database(conn: Any, config: AuthConfig) -> UsersTable:
+    """Everything that must be true before the server can use this database."""
+    if await pending_migrations(conn) > 0:
+        raise SetupError(["the database is not up to date; run: myauth migrate"])
+    return await inspect_users_table(conn, config)

@@ -14,6 +14,11 @@ class SetupError(Exception):
         self.problems = problems
 
 
+def clean_url(url: str) -> str:
+    """Accept SQLAlchemy-style URLs such as postgresql+asyncpg://"""
+    return re.sub(r"^(postgres(?:ql)?)\+\w+://", r"\1://", url)
+
+
 def database_url(config: AuthConfig) -> str:
     """Read the connection string named by `url_env` from this process's environment.
 
@@ -24,8 +29,7 @@ def database_url(config: AuthConfig) -> str:
     url = os.environ.get(name)
     if not url:
         raise SetupError([f"environment variable {name} is not set"])
-    # Accept SQLAlchemy-style URLs such as postgresql+asyncpg://
-    return re.sub(r"^(postgres(?:ql)?)\+\w+://", r"\1://", url)
+    return clean_url(url)
 
 
 async def _connect(*args: Any, **kwargs: Any) -> Any:

@@ -13,11 +13,9 @@ from myauth_config import AuthConfig
 from myauth_db import (
     DuplicateEmail,
     Session,
-    SetupError,
     Store,
-    inspect_users_table,
+    check_database,
     open_pool,
-    pending_migrations,
 )
 from pydantic import BaseModel, EmailStr, Field
 from redis.asyncio import Redis
@@ -81,9 +79,7 @@ def create_app(
         pool = await open_pool(database_url)
         try:
             async with pool.acquire() as conn:
-                if await pending_migrations(conn) > 0:
-                    raise SetupError(["the database is not up to date; run: myauth migrate"])
-                users = await inspect_users_table(conn, config)
+                users = await check_database(conn, config)
             store = Store(pool, users, timedelta(days=config.tokens.refresh_ttl_days))
             yield
         finally:
