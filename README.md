@@ -1,7 +1,7 @@
 # myauth
 
 Auth for many projects, where each project keeps its users in its own database.
-Early stage: one project works end to end. It is not ready for public use, because
+Early stage: it works end to end, for one project or many. It is not ready for public use, because
 email verification and password reset are missing.
 See the [architecture](docs/architecture.md) and the
 [decisions behind it](docs/decisions.md).
@@ -23,6 +23,30 @@ Set `DATABASE_URL` and `REDIS_URL` in your environment, then:
 uv run myauth migrate           # creates our tables in a separate `myauth` schema
 uv run myauth-server run        # http://localhost:8000, API docs at /docs
 ```
+
+## Run it for many projects
+
+Hosted mode serves each project at its own URL, such as `/t/shop-app/login`. It needs:
+
+| Variable | Purpose |
+|---|---|
+| `MYAUTH_CONTROL_DATABASE_URL` | A separate Postgres database that lists the projects |
+| `MYAUTH_ENCRYPTION_KEY` | From `uv run myauth-server new-encryption-key`. Back it up |
+| `REDIS_URL` | Rate limits |
+
+For each project, run `myauth migrate` against its database. Then set
+`TENANT_DATABASE_URL` to that database and add it:
+
+```
+uv run myauth-server tenants add auth.yaml
+uv run myauth-server run-hosted --public-url https://auth.example.com
+```
+
+`tenants` also has `update`, `disable`, `enable` and `list`. Changes reach a running
+server within 30 seconds. In the SDK, a project's issuer is its URL, such as
+`https://auth.example.com/t/shop-app`.
+
+## Endpoints
 
 | Endpoint | Body |
 |---|---|

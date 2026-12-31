@@ -12,7 +12,7 @@ from a 4-core, 8 GB development laptop, so they show scale, not production capac
 | # | Decision | Main cost | Status |
 |---|---|---|---|
 | 1 | Apps verify tokens themselves | Logout is not instant | Built |
-| 2 | Self-hosted first, hosted from the same code | Hard scaling problems come later | Self-hosted built |
+| 2 | Self-hosted first, hosted from the same code | Hard scaling problems come later | Built |
 | 3 | Map onto the tenant's users table | We depend on a table we do not control | Built |
 | 4 | Treat `auth.yaml` as untrusted | Stricter rules for tenants | Built, hosted parts planned |
 | 5 | Sign with a private key, check with a public one | A key file to protect | Built |
@@ -20,11 +20,12 @@ from a 4-core, 8 GB development laptop, so they show scale, not production capac
 | 7 | Argon2id in a limited worker pool | Logins are slow and use a lot of memory | Built |
 | 8 | Simple Redis counters for login limits | Strangers can lock someone out | Built |
 | 9 | Keep logins working when Redis is down | No limits during that time | Built |
-| 10 | Isolate tenants from each other | More limits to tune | Mostly planned |
+| 10 | Isolate tenants from each other | More limits to tune | Partly built |
 | 11 | Python first | Slower token checks than Go or Rust | Built |
 | 12 | List browser origins in `auth.yaml` | One more setting per project | Built |
 | 13 | Encrypt tenants' secrets with one master key | Losing the key loses them all | Built |
 | 14 | Only the operator adds tenants, by command line | No self-service sign-up | Built |
+| 15 | Run a separate app for each hosted project | Some memory per project | Built |
 
 ## Decisions
 
@@ -52,9 +53,8 @@ one server handles many projects. We planned to start with hosted, then switched
   be tested. Self-hosting also keeps database credentials with their owner.
 - **Trade-off:** connection pools, noisy neighbours and encrypted credentials, the
   main things this project is meant to explore, come later.
-- **Expected:** `create_app` currently fixes one project for the life of the process.
-  Hosted mode must look up the project on each request, so that part will change
-  most. The queries, password and token code should carry over.
+- **Result:** the queries, password and token code carried over unchanged. Hosted mode
+  runs the self-hosted app once per project (decision 15).
 
 ### 3. Map onto the tenant's users table
 
@@ -158,9 +158,11 @@ per email.
 ### 10. Isolate tenants from each other
 
 - **Why:** in hosted mode, one tenant's slow database must not slow down the rest.
-- **Built:** connection and query timeouts of 5 seconds, and at most 10 connections.
-- **Planned:** a small pool per tenant, opened on first use and closed when idle, an
-  overall cap, and a limit on each tenant's concurrent work.
+- **Built:** a pool of at most 5 connections per tenant, opened on first use, with
+  connection and query timeouts of 5 seconds. After a failed connection, that tenant's
+  requests fail at once for 5 seconds instead of each waiting for a timeout.
+- **Planned:** closing idle pools, an overall cap on connections, and a limit on each
+  tenant's concurrent work.
 - **Trade-off:** a tenant returning after a quiet period waits for a new connection.
 - **Expected:** the password worker pool is shared, so a login flood at one tenant
   will slow logins for all of them, even with separate database pools. It will
@@ -184,8 +186,8 @@ server allows it (CORS). The server does the enforcing; the list of domains,
   except on localhost, because such pages can be altered on their way to the user.
 - **Trade-off:** wildcards such as `*.example.com` are not supported, so every
   preview or staging domain must be listed.
-- **Expected:** in hosted mode the list must be looked up per project, so that one
-  project's site cannot call another's login.
+- **Hosted mode:** each project has its own list, so one project's site cannot call
+  another's login.
 - **Limits:** this only affects browsers. Scripts ignore it, so it does not replace
   the login limits.
 
@@ -212,6 +214,25 @@ AES-256-GCM. The key comes from `MYAUTH_ENCRYPTION_KEY`, never from the database
 - **Also:** `tenants add` reads the URL from `TENANT_DATABASE_URL`, not from the variable
   the tenant's file names, for the reason given in decision 4. It checks the database
   first, so a broken project is never saved.
+
+### 15. Run a separate app for each hosted project
+
+A small dispatcher reads the project from `/t/<project>/...` and passes the request to
+that project's own copy of the login app. Copies are created on first use.
+
+- **Why:** the alternative is one app that looks up the right keys, origins, limits and
+  database on every request, where one missed lookup mixes up two projects. Here a
+  project's app has no access to another's settings.
+- **Shared on purpose:** the password workers, because memory has to be limited for the
+  whole server, and the Redis connection.
+- **Trade-off:** memory for each project in use. Measured at about 85 KiB, plus roughly
+  4 ms on its first request, before any database connections.
+- **Expected:** apps stay loaded until their project changes or the server restarts.
+  That is fine for hundreds of projects. For many thousands, idle ones should be unloaded
+  along with their connections.
+- **Also:** the registry is rechecked every 30 seconds, so disabling a project takes up
+  to that long, and access tokens already issued still last until they expire. If the
+  control database is down, projects already loaded keep working.
 
 ## Changes made along the way
 
