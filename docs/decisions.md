@@ -23,6 +23,8 @@ from a 4-core, 8 GB development laptop, so they show scale, not production capac
 | 10 | Isolate tenants from each other | More limits to tune | Mostly planned |
 | 11 | Python first | Slower token checks than Go or Rust | Built |
 | 12 | List browser origins in `auth.yaml` | One more setting per project | Built |
+| 13 | Encrypt tenants' secrets with one master key | Losing the key loses them all | Built |
+| 14 | Only the operator adds tenants, by command line | No self-service sign-up | Built |
 
 ## Decisions
 
@@ -187,6 +189,30 @@ server allows it (CORS). The server does the enforcing; the list of domains,
 - **Limits:** this only affects browsers. Scripts ignore it, so it does not replace
   the login limits.
 
+### 13. Encrypt tenants' secrets with one master key
+
+The control database stores each tenant's database URL and signing key encrypted with
+AES-256-GCM. The key comes from `MYAUTH_ENCRYPTION_KEY`, never from the database.
+
+- **Why:** a leaked copy or backup of the control database is then not enough to reach
+  tenants' databases or forge their tokens.
+- **Trade-off:** someone who takes over the running server can read everything,
+  because the server needs the key to work.
+- **Expected:** if the key is lost, every tenant must be added again with a new signing
+  key, so it needs its own backup, kept apart from the database's. Changing the key is
+  not built yet.
+- **Also:** each value is tied to its tenant, so copying one tenant's encrypted
+  database URL into another's row fails instead of quietly connecting them.
+
+### 14. Only the operator adds tenants, by command line
+
+- **Why:** a tenant chooses which host we connect to. Until private addresses are
+  blocked, letting strangers do that would let them probe our internal network.
+- **Trade-off:** no sign-up page, and someone must run a command for every change.
+- **Also:** `tenants add` reads the URL from `TENANT_DATABASE_URL`, not from the variable
+  the tenant's file names, for the reason given in decision 4. It checks the database
+  first, so a broken project is never saved.
+
 ## Changes made along the way
 
 | What happened | What we changed | Effect |
@@ -203,6 +229,6 @@ Needed before public use:
 
 - Email verification and password reset
 - Password change, which must also end that user's sessions
-- Signing key rotation
+- Signing key and encryption key rotation
 - Cleanup of expired sessions
 - An audit log

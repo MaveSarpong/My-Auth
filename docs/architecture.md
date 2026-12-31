@@ -29,7 +29,7 @@ keep working until their access token expires; only login and refresh fail.
 | `packages/config` | The `auth.yaml` contract, shared by everything | built |
 | `packages/cli` | `init`, `validate`, `migrate`; later `doctor` | built |
 | `packages/db` | Migrations and queries for a tenant's database | built |
-| `packages/server` | FastAPI: register, login, refresh, logout, JWKS | self-hosted mode built |
+| `packages/server` | FastAPI: register, login, refresh, logout, JWKS | self-hosted mode and tenant registry built |
 | `packages/sdk-python` | ASGI middleware that verifies tokens locally | built |
 | `loadtest` | k6 scenarios and recorded results | after hosted mode |
 
@@ -80,7 +80,8 @@ Problems in `Rate Limit API` that must not come along:
    login, refresh, logout and JWKS, tested against real Postgres. Done.
 3. **Python SDK.** Done.
    Before any public use, close the [known gaps](decisions.md#known-gaps).
-4. **Hosted mode.** Tenant registry, encrypted credentials, pool manager.
+4. **Hosted mode.** In three parts: the tenant registry with encrypted credentials
+   (done), a URL per tenant, and the pool manager.
 5. **Break it.** Record throughput and p99 latency, then repeat with one tenant's
    database made slow. Target: other tenants' p99 barely moves.
 6. **OAuth**, then the real-time alert service as a tenant.
