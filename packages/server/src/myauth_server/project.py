@@ -1,0 +1,74 @@
+import asyncio
+import logging
+import time
+from datetime import timedelta
+from typing import Any
+
+from myauth_config import AuthConfig
+from myauth_db import SetupError, Store, check_database, open_pool
+from redis.asyncio import Redis
+
+from myauth_server.limits import Limiter
+from myauth_server.tokens import TokenSigner
+
+logger = logging.getLogger(__name__)
+
+# After a failed connection, fail at once for this long instead of trying again.
+RETRY_SECONDS = 5
+
+
+class Project:
+    """What belongs to one project alone: its keys, limits and database connections."""
+
+    def __init__(
+        self,
+        config: AuthConfig,
+        database_url: str,
+        key_pem: bytes,
+        issuer: str,
+        redis: Redis,
+        max_connections: int = 10,
+    ) -> None:
+        self.config = config
+        self.signer = TokenSigner(
+            key_pem, issuer, config.project, timedelta(minutes=config.tokens.access_ttl_minutes)
+        )
+        self.limiter = Limiter(redis, config.project)
+        self._database_url = database_url
+        self._max_connections = max_connections
+        self._pool: Any = None
+        self._store: Store | None = None
+        self._failed_at = float("-inf")
+        self._lock = asyncio.Lock()
+
+    async def store(self) -> Store:
+        """The project's database, connected on first use."""
+        if self._store:
+            return self._store
+        async with self._lock:  # so that simultaneous first requests open one pool
+            if self._store:
+                return self._store
+            if time.monotonic() - self._failed_at < RETRY_SECONDS:
+                raise SetupError(["the database failed a moment ago"])
+            try:
+                self._store = await self._connect()
+            except Exception:
+                self._failed_at = time.monotonic()
+                raise
+            return self._store
+
+    async def _connect(self) -> Store:
+        pool = await open_pool(self._database_url, self._max_connections)
+        try:
+            async with pool.acquire() as conn:
+                users = await check_database(conn, self.config)
+        except BaseException:
+            await pool.close()
+            raise
+        self._pool = pool
+        return Store(pool, users, timedelta(days=self.config.tokens.refresh_ttl_days))
+
+    async def close(self) -> None:
+        async with self._lock:
+            if self._pool:
+                await self._pool.close()

@@ -6,11 +6,13 @@ from pathlib import Path
 
 import uvicorn
 from myauth_config import ConfigError, load_config
-from myauth_db import SetupError, database_url
+from myauth_db import SetupError, clean_url, database_url
 
 from myauth_server.admin import add_commands, run_tenants
 from myauth_server.app import create_app
-from myauth_server.encryption import new_encryption_key
+from myauth_server.encryption import Encryption, new_encryption_key
+from myauth_server.environment import redis_url, require_env
+from myauth_server.hosted import create_hosted_app
 from myauth_server.tokens import generate_key
 
 
@@ -27,25 +29,32 @@ def keygen(path: Path) -> int:
     return 0
 
 
-def _redis_url() -> str:
-    url = os.environ.get("REDIS_URL")
-    if not url:
-        raise SetupError(["environment variable REDIS_URL is not set (needed for rate limits)"])
-    if not url.startswith(("redis://", "rediss://")):
-        raise SetupError(["REDIS_URL must start with redis:// or rediss://"])
-    return url
-
-
 def run(config_path: Path, key_path: Path, issuer: str, host: str, port: int) -> int:
     try:
         config = load_config(config_path)
-        app = create_app(config, database_url(config), _redis_url(), key_path.read_bytes(), issuer)
+        app = create_app(config, database_url(config), redis_url(), key_path.read_bytes(), issuer)
     except (ConfigError, SetupError) as exc:
         for problem in exc.problems:
             print(f"  - {problem}", file=sys.stderr)
         return 1
     except (OSError, ValueError) as exc:
         print(f"Could not load the signing key {key_path}: {exc}", file=sys.stderr)
+        return 1
+    uvicorn.run(app, host=host, port=port)
+    return 0
+
+
+def run_hosted(public_url: str, host: str, port: int) -> int:
+    try:
+        app = create_hosted_app(
+            clean_url(require_env("MYAUTH_CONTROL_DATABASE_URL")),
+            redis_url(),
+            Encryption(require_env("MYAUTH_ENCRYPTION_KEY")),
+            public_url,
+        )
+    except SetupError as exc:
+        for problem in exc.problems:
+            print(f"  - {problem}", file=sys.stderr)
         return 1
     uvicorn.run(app, host=host, port=port)
     return 0
@@ -65,6 +74,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_parser.add_argument("--host", default="127.0.0.1")
     run_parser.add_argument("--port", type=int, default=8000)
 
+    hosted_parser = commands.add_parser("run-hosted", help="start the server for many projects")
+    hosted_parser.add_argument("--public-url", help="public URL of this server")
+    hosted_parser.add_argument("--host", default="127.0.0.1")
+    hosted_parser.add_argument("--port", type=int, default=8000)
+
     commands.add_parser("new-encryption-key", help="print a key for MYAUTH_ENCRYPTION_KEY")
     add_commands(commands)
 
@@ -76,5 +90,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.command == "keygen":
         return keygen(args.path)
-    issuer = args.issuer or f"http://localhost:{args.port}"
-    return run(args.config, args.key, issuer, args.host, args.port)
+    local_url = f"http://localhost:{args.port}"
+    if args.command == "run-hosted":
+        return run_hosted(args.public_url or local_url, args.host, args.port)
+    return run(args.config, args.key, args.issuer or local_url, args.host, args.port)

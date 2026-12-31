@@ -2,7 +2,6 @@
 
 import argparse
 import asyncio
-import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -12,6 +11,7 @@ from myauth_config import ConfigError, load_config
 from myauth_db import SetupError, check_database, clean_url, migrate, open_pool
 
 from myauth_server.encryption import Encryption
+from myauth_server.environment import require_env
 from myauth_server.registry import MIGRATIONS, SCHEMA, Registry
 
 
@@ -29,18 +29,11 @@ def add_commands(commands: Any) -> None:
     actions.add_parser("list", help="list all projects")
 
 
-def _env(name: str) -> str:
-    value = os.environ.get(name)
-    if not value:
-        raise SetupError([f"environment variable {name} is not set"])
-    return value
-
-
 async def _save(registry: Registry, action: str, path: Path) -> str:
     config = load_config(path)
     # A fixed name on purpose. Reading the variable named by the tenant's url_env
     # would let a tenant's file point at any secret in this environment.
-    url = clean_url(_env("TENANT_DATABASE_URL"))
+    url = clean_url(require_env("TENANT_DATABASE_URL"))
     pool = await open_pool(url, max_size=1)
     try:
         async with pool.acquire() as conn:
@@ -55,8 +48,8 @@ async def _save(registry: Registry, action: str, path: Path) -> str:
 
 
 async def _run(args: argparse.Namespace) -> str:
-    encryption = Encryption(_env("MYAUTH_ENCRYPTION_KEY"))
-    pool = await open_pool(clean_url(_env("MYAUTH_CONTROL_DATABASE_URL")), max_size=1)
+    encryption = Encryption(require_env("MYAUTH_ENCRYPTION_KEY"))
+    pool = await open_pool(clean_url(require_env("MYAUTH_CONTROL_DATABASE_URL")), max_size=1)
     try:
         async with pool.acquire() as conn:
             await migrate(conn, MIGRATIONS, SCHEMA)

@@ -1,7 +1,6 @@
 import logging
-from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
-from datetime import timedelta
+from collections.abc import AsyncIterator, Callable
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Annotated, Any
 
 import asyncpg
@@ -10,25 +9,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from myauth_config import AuthConfig
-from myauth_db import (
-    DuplicateEmail,
-    Session,
-    Store,
-    check_database,
-    open_pool,
-)
+from myauth_db import DuplicateEmail, Session, SetupError
 from pydantic import BaseModel, EmailStr, Field
 from redis.asyncio import Redis
 
-from myauth_server.limits import (
-    PER_ADDRESS,
-    PER_EMAIL,
-    Limiter,
-    TooManyAttempts,
-    address_group,
-)
+from myauth_server.limits import PER_ADDRESS, PER_EMAIL, TooManyAttempts, address_group
 from myauth_server.passwords import Busy, Passwords, needs_upgrade
-from myauth_server.tokens import TokenSigner
+from myauth_server.project import Project
 
 logger = logging.getLogger(__name__)
 
@@ -61,41 +48,32 @@ class TokenPair(BaseModel):
     expires_in: int
 
 
+def connect_redis(url: str) -> Redis:
+    return Redis.from_url(url, socket_timeout=0.5, socket_connect_timeout=0.5)
+
+
 def create_app(
     config: AuthConfig, database_url: str, redis_url: str, key_pem: bytes, issuer: str
 ) -> FastAPI:
-    """Self-hosted mode: one tenant, fixed for the life of the process."""
-    signer = TokenSigner(
-        key_pem, issuer, config.project, timedelta(minutes=config.tokens.access_ttl_minutes)
-    )
+    """Self-hosted mode: one project, fixed for the life of the process."""
+    redis = connect_redis(redis_url)
     passwords = Passwords()
-    redis = Redis.from_url(redis_url, socket_timeout=0.5, socket_connect_timeout=0.5)
-    limiter = Limiter(redis, config.project)
-    store: Store  # set at startup, once the database has been checked
+    project = Project(config, database_url, key_pem, issuer, redis)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
-        nonlocal store
-        pool = await open_pool(database_url)
         try:
-            async with pool.acquire() as conn:
-                users = await check_database(conn, config)
-            store = Store(pool, users, timedelta(days=config.tokens.refresh_ttl_days))
+            await project.store()  # refuse to start if the database is not usable
             yield
         finally:
+            await project.close()
             passwords.close()
             await redis.aclose()
-            await pool.close()
 
-    app = FastAPI(title="myauth", lifespan=lifespan)
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=config.allowed_origins,
-        allow_methods=["POST"],
-        allow_headers=["Content-Type"],
-        expose_headers=["Retry-After"],  # so pages can say how long to wait
-    )
+    return project_app(project, passwords, lifespan)
 
+
+def add_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(RequestValidationError)
     async def invalid_request(_: Request, exc: RequestValidationError) -> JSONResponse:
         # The default response echoes the input, which here includes passwords.
@@ -110,14 +88,16 @@ def create_app(
             headers={"Retry-After": str(exc.retry_after)},
         )
 
-    async def unavailable(_: Request, exc: Exception) -> JSONResponse:
-        logger.warning("request refused: %s", type(exc).__name__)
+    async def unavailable(request: Request, exc: Exception) -> JSONResponse:
+        reason = str(exc) if isinstance(exc, SetupError) else type(exc).__name__
+        logger.warning("%s refused: %s", request.url.path, reason)
         return JSONResponse(
             {"detail": "Temporarily unavailable"}, status_code=503, headers={"Retry-After": "1"}
         )
 
     for error in (
         Busy,
+        SetupError,  # the project's database is not usable
         OSError,  # includes timeouts and every failure to connect
         asyncpg.InterfaceError,
         asyncpg.PostgresConnectionError,
@@ -126,22 +106,40 @@ def create_app(
     ):
         app.add_exception_handler(error, unavailable)
 
+
+def project_app(
+    project: Project,
+    passwords: Passwords,
+    lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
+) -> FastAPI:
+    """The login endpoints for one project."""
+    app = FastAPI(title=f"myauth: {project.config.project}", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=project.config.allowed_origins,
+        allow_methods=["POST"],
+        allow_headers=["Content-Type"],
+        expose_headers=["Retry-After"],  # so pages can say how long to wait
+    )
+    add_error_handlers(app)
+
     def token_pair(session: Session, response: Response) -> TokenPair:
         response.headers["Cache-Control"] = "no-store"
         return TokenPair(
-            access_token=signer.issue(session.user_id, session.id),
+            access_token=project.signer.issue(session.user_id, session.id),
             refresh_token=session.refresh_token,
-            expires_in=signer.ttl_seconds,
+            expires_in=project.signer.ttl_seconds,
         )
 
     async def limit_address(request: Request) -> None:
         host = request.client.host if request.client else "unknown"
-        await limiter.count(PER_ADDRESS, address_group(host))
+        await project.limiter.count(PER_ADDRESS, address_group(host))
 
-    if config.auth.password:
+    if project.config.auth.password:
 
         @app.post("/register", status_code=201, dependencies=[Depends(limit_address)])
         async def register(body: Registration) -> Registered:
+            store = await project.store()
             try:
                 user_id = await store.create_user(body.email, await passwords.hash(body.password))
             except DuplicateEmail:
@@ -151,14 +149,15 @@ def create_app(
         @app.post("/login", dependencies=[Depends(limit_address)])
         async def login(body: Credentials, response: Response) -> TokenPair:
             # Counted before checking, so parallel guesses cannot slip through.
-            await limiter.count(PER_EMAIL, body.email)
+            await project.limiter.count(PER_EMAIL, body.email)
+            store = await project.store()
             user = await store.find_user_by_email(body.email)
             stored = user.password_hash if user else None
             correct = await passwords.verify(body.password, stored)
             # One answer for every failure, so callers cannot probe for accounts.
             if not correct or user is None or stored is None or not user.is_active:
                 raise HTTPException(401, "Invalid email or password")
-            await limiter.clear(PER_EMAIL, body.email)
+            await project.limiter.clear(PER_EMAIL, body.email)
             if needs_upgrade(stored):
                 upgraded = await passwords.hash(body.password)
                 await store.replace_password_hash(user.id, stored, upgraded)
@@ -166,6 +165,7 @@ def create_app(
 
     @app.post("/refresh")
     async def refresh(body: RefreshToken, response: Response) -> TokenPair:
+        store = await project.store()
         session = await store.rotate_session(body.refresh_token)
         if session is None:
             raise HTTPException(401, "Session ended. Please log in again")
@@ -173,12 +173,13 @@ def create_app(
 
     @app.post("/logout", status_code=204)
     async def logout(body: RefreshToken) -> None:
+        store = await project.store()
         await store.end_session(body.refresh_token)
 
     @app.get("/.well-known/jwks.json")
     async def jwks(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = "public, max-age=300"
-        return signer.jwks
+        return project.signer.jwks
 
     @app.get("/health")
     async def health() -> dict[str, str]:
