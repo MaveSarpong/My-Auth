@@ -5,8 +5,8 @@ A project describes itself in `auth.yaml`, and its backend verifies tokens
 locally with an SDK. "myauth" is a working name.
 
 Status: login with email and password works, for one self-hosted project or many hosted
-ones, and apps can verify tokens with the Python SDK. Stricter connection limits, email
-features and OAuth are still the plan. See the build order.
+ones, with email verification and password reset. Apps can verify tokens with the
+Python SDK. OAuth is still the plan. See the build order.
 
 ## Shape
 
@@ -29,16 +29,16 @@ keep working until their access token expires; only login and refresh fail.
 | `packages/config` | The `auth.yaml` contract, shared by everything | built |
 | `packages/cli` | `init`, `validate`, `migrate`; later `doctor` | built |
 | `packages/db` | Migrations and queries for a tenant's database | built |
-| `packages/server` | FastAPI: register, login, refresh, logout, JWKS | built |
+| `packages/server` | FastAPI: login, sessions, email links, JWKS, many projects | built |
 | `packages/sdk-python` | ASGI middleware that verifies tokens locally | built |
-| `loadtest` | k6 scenarios and recorded results | after hosted mode |
+| `loadtest` | Load tests and recorded results | first one built |
 
 ## What lives where
 
 | Data | Location |
 |---|---|
 | Email, password hash | Tenant's own users table, reached by field mapping |
-| Refresh sessions, OAuth links, audit log | Tenant's database, in tables we create |
+| Refresh sessions, email links, OAuth links, audit log | Tenant's database, in tables we create |
 | Tenant slug, status, validated config | Control database |
 | Tenant database credentials, private signing keys | Control database, encrypted |
 | Rate-limit and lockout counters | Redis; safe to lose |
@@ -80,8 +80,8 @@ Problems in `Rate Limit API` that must not come along:
    login, refresh, logout and JWKS, tested against real Postgres. Done.
 3. **Python SDK.** Done.
    Before any public use, close the [known gaps](decisions.md#known-gaps).
-4. **Hosted mode.** In three parts: the tenant registry with encrypted credentials
-   (done), a URL per tenant (done), and stricter connection limits.
-5. **Break it.** Record throughput and p99 latency, then repeat with one tenant's
-   database made slow. Target: other tenants' p99 barely moves.
+4. **Hosted mode.** Tenant registry with encrypted credentials, a URL per tenant, and
+   isolation between tenants. Done.
+5. **Break it.** The [noisy neighbour test](../loadtest/README.md) is done. Still to
+   measure: throughput and p99 latency on a real server, with many tenants.
 6. **OAuth**, then the real-time alert service as a tenant.

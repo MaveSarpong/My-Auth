@@ -1,10 +1,9 @@
 # myauth
 
 Auth for many projects, where each project keeps its users in its own database.
-Early stage: it works end to end, for one project or many. It is not ready for public use, because
-email verification and password reset are missing.
-See the [architecture](docs/architecture.md) and the
-[decisions behind it](docs/decisions.md).
+Early stage: it works end to end, for one project or many, but it is not ready for
+public use yet. See the [known gaps](docs/decisions.md#known-gaps), the
+[architecture](docs/architecture.md) and the [decisions behind it](docs/decisions.md).
 
 ## Run it for one project
 
@@ -55,6 +54,54 @@ server within 30 seconds. In the SDK, a project's issuer is its URL, such as
 | `POST /refresh` | `refresh_token` |
 | `POST /logout` | `refresh_token` |
 | `GET /.well-known/jwks.json` | |
+
+With email set up, there are also:
+
+| Endpoint | Body |
+|---|---|
+| `POST /verify-email` | `token` |
+| `POST /resend-verification` | `email` |
+| `POST /forgot-password` | `email` |
+| `POST /reset-password` | `token`, `password` |
+
+## Email verification and password reset
+
+Map `users.fields.email_verified` to a boolean column and add this to `auth.yaml`:
+
+```yaml
+email:
+  sender_name: My Shop
+  verify_url: https://shop.example.com/verify-email
+  reset_url: https://shop.example.com/reset-password
+```
+
+Then tell the server which mail server to use:
+
+| Variable | Example |
+|---|---|
+| `SMTP_HOST` | `smtp.resend.com`, or `localhost` for the test inbox |
+| `SMTP_PORT` | `465` or `587` (the default), or `1025` for the test inbox |
+| `SMTP_USERNAME`, `SMTP_PASSWORD` | From your provider; not needed for the test inbox |
+| `EMAIL_FROM` | `auth@example.com` |
+
+`docker compose up -d` starts a test inbox at http://localhost:8025. It catches every
+email, so nothing reaches real people.
+
+The two URLs are pages in your app. The link in the email ends in `#token=...`, and the
+page sends that token to us:
+
+```js
+const token = new URLSearchParams(location.hash.slice(1)).get("token");
+await fetch("https://auth.example.com/verify-email", {
+  method: "POST",
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify({ token }),
+});
+```
+
+The reset page asks for a new password and sends it along to `/reset-password`. With
+email on, users cannot log in until their address is verified (403), and `/register`
+gives the same answer whether or not the address already has an account.
 
 Too many tries get a 429 with `Retry-After`: 30 a minute from one address, and 10
 wrong passwords in 15 minutes for one email. If the server sits behind a proxy, set

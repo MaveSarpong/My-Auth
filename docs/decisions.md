@@ -20,12 +20,13 @@ from a 4-core, 8 GB development laptop, so they show scale, not production capac
 | 7 | Argon2id in a limited worker pool | Logins are slow and use a lot of memory | Built |
 | 8 | Simple Redis counters for login limits | Strangers can lock someone out | Built |
 | 9 | Keep logins working when Redis is down | No limits during that time | Built |
-| 10 | Isolate tenants from each other | More limits to tune | Partly built |
+| 10 | Isolate tenants from each other | More limits to tune | Built |
 | 11 | Python first | Slower token checks than Go or Rust | Built |
 | 12 | List browser origins in `auth.yaml` | One more setting per project | Built |
 | 13 | Encrypt tenants' secrets with one master key | Losing the key loses them all | Built |
 | 14 | Only the operator adds tenants, by command line | No self-service sign-up | Built |
 | 15 | Run a separate app for each hosted project | Some memory per project | Built |
+| 16 | Email links that work once, sent after the response | Failed sends are only logged | Built |
 
 ## Decisions
 
@@ -118,9 +119,8 @@ Only a hash is stored. Using an old token again ends the whole session.
   stops a flood of logins from piling up without end.
 - **Trade-off:** each hash uses 64 MiB. With 4 workers, that is up to 256 MiB.
 - **Seen so far:** about 9 password checks a second.
-- **Expected:** this will be the first limit a login load test hits. With 4 workers,
-  32 checks may be queued or running, so the slowest accepted login should wait
-  roughly 3 to 4 seconds. Beyond that, callers get a 503.
+- **Confirmed by load test:** this is the first limit a login flood hits. Each project may
+  have 16 checks waiting. Beyond that, its callers get a 503.
 - **Open question:** OWASP also accepts 19 MiB, 2 passes and 1 lane, which should
   allow more logins per second. Measure on the real hardware before choosing.
 - **Also:** existing bcrypt hashes still work and are upgraded at the next login.
@@ -137,7 +137,7 @@ per email.
   minute and 30 more at the start of the next.
 - **Why emails without an account lock too:** otherwise a lockout would reveal which
   emails are registered. Registration still reveals this through its "already
-  registered" answer, until email verification exists.
+  registered" answer, unless the project has email set up (decision 16).
 - **Expected:**
   - A stranger can lock someone out for 15 minutes on purpose.
   - Offices and universities sharing one address may hit the 30-a-minute limit.
@@ -161,12 +161,16 @@ per email.
 - **Built:** a pool of at most 5 connections per tenant, opened on first use, with
   connection and query timeouts of 5 seconds. After a failed connection, that tenant's
   requests fail at once for 5 seconds instead of each waiting for a timeout.
-- **Planned:** closing idle pools, an overall cap on connections, and a limit on each
-  tenant's concurrent work.
+  Requests wait at most 2 seconds for a free connection. Idle connections close after a
+  minute. For password work, projects take turns, each with its own queue.
+- **Measured:** when a neighbour was flooded with logins, a quiet project's successful
+  logins went from 13% to 100%. See the [load test](../loadtest/README.md).
+- **Not built:** an overall cap on connections. The worst case is 5 for every active
+  project, spread over their own databases, so we left it out until it matters.
 - **Trade-off:** a tenant returning after a quiet period waits for a new connection.
-- **Expected:** the password worker pool is shared, so a login flood at one tenant
-  will slow logins for all of them, even with separate database pools. It will
-  probably need a limit per tenant as well.
+- **Still true:** tenants share the CPU. During a flood, the quiet project's logins took
+  about 1.2 seconds instead of 0.1. Many flooded tenants at once would make that worse,
+  because each of them gets a turn.
 
 ### 11. Python first
 
@@ -234,6 +238,34 @@ that project's own copy of the login app. Copies are created on first use.
   to that long, and access tokens already issued still last until they expire. If the
   control database is down, projects already loaded keep working.
 
+### 16. Email links that work once, sent after the response
+
+Projects that set up `email` get email verification and password reset. We send over
+plain SMTP, so any provider works and changing provider needs no code.
+
+- **Links:** the token is random, stored only as a hash, works once, and expires after 24
+  hours (verification) or 1 hour (reset). It stops working if the user's address changes.
+  It follows a `#` in the link, which browsers do not send to servers, so it stays out
+  of logs.
+- **Nothing reveals who has an account:** sign-up and "forgot password" always answer the
+  same. Looking up the user and sending happen after the response, so timing does not
+  give it away either.
+- **Signing up with someone else's address:** the real owner would later sign up and be
+  told the account exists. We send them a link to set a new password, never one that
+  approves the password the other person chose.
+- **Reset also ends every session and lifts a lockout.** An intruder is thrown out, and
+  someone locked out on purpose can get back in.
+- **Trade-off:** if sending fails, the user is not told. We log it, and they can ask for
+  another email.
+- **Trade-off:** one address gets at most 5 emails an hour, so a stranger can use up
+  someone's allowance and delay their reset.
+- **Expected:** existing users whose `email_verified` is false cannot log in once a project
+  turns this on, until they ask for a link. Set the column for trusted users first.
+- **Expected:** all hosted projects send from one address, so one project that attracts
+  spam complaints can hurt delivery for all of them.
+- **Upgrading:** this adds a table, so every project's database needs `myauth migrate`
+  before the new server will use it.
+
 ## Changes made along the way
 
 | What happened | What we changed | Effect |
@@ -241,6 +273,8 @@ that project's own copy of the login app. Copies are created on first use.
 | Under load, correct passwords were reported as wrong. Argon2 had run out of memory, and we treated every failure as a mismatch. | Only a real mismatch counts as wrong. Anything else returns 503. | Users are asked to retry instead of being told their password is wrong. |
 | A dropped tenant database returned a 500, and listing Postgres error codes missed a case. | Any failure to connect counts as "unavailable". | Clients get a 503 they can retry. |
 | Tests failed at random when memory ran low. | Server tests use cheap hashing. | Reliable and faster, but tests say nothing about real login speed. |
+| A login flood at one project made 87% of another's logins fail. They shared one queue for password work. | Each project has its own queue, and they take turns. | All of the other project's logins succeed, but more slowly. |
+| With its database frozen, a project's requests took up to 16 seconds to fail. | Requests wait at most 2 seconds for a connection. | They usually fail after 2 seconds. A database that is merely slow may now refuse some requests that would have succeeded. |
 | Lockouts were planned as a table in the tenant's database. | They became Redis counters. | Less code and no extra database writes, but losing Redis clears all lockouts. |
 | Some code was more complicated than it needed to be. | We simplified five places. | A logout at the same instant as a refresh may still yield one access token, which expires as usual. |
 
@@ -248,7 +282,6 @@ that project's own copy of the login app. Copies are created on first use.
 
 Needed before public use:
 
-- Email verification and password reset
 - Password change, which must also end that user's sessions
 - Signing key and encryption key rotation
 - Cleanup of expired sessions
