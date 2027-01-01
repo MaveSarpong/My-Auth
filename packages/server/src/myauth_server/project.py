@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any
 
@@ -29,11 +30,11 @@ class Project:
         issuer: str,
         redis: Redis,
         max_connections: int = 10,
+        other_keys: Sequence[bytes] = (),
     ) -> None:
         self.config = config
-        self.signer = TokenSigner(
-            key_pem, issuer, config.project, timedelta(minutes=config.tokens.access_ttl_minutes)
-        )
+        self._issuer = issuer
+        self.set_keys(key_pem, other_keys)
         self.limiter = Limiter(redis, config.project)
         self._database_url = database_url
         self._max_connections = max_connections
@@ -42,6 +43,11 @@ class Project:
         self._cleanup: asyncio.Task[None] | None = None
         self._failed_at = float("-inf")
         self._lock = asyncio.Lock()
+
+    def set_keys(self, key_pem: bytes, other_keys: Sequence[bytes]) -> None:
+        """Changes keys without disturbing requests or database connections."""
+        ttl = timedelta(minutes=self.config.tokens.access_ttl_minutes)
+        self.signer = TokenSigner(key_pem, self._issuer, self.config.project, ttl, other_keys)
 
     async def store(self) -> Store:
         """The project's database, connected on first use."""

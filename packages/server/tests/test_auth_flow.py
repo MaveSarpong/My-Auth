@@ -1,5 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from typing import Any
 
 import asyncpg
@@ -11,7 +12,7 @@ from myauth_config import parse_config
 from myauth_db import SetupError, migrate
 from myauth_server.app import create_app
 from myauth_server.limits import address_group
-from myauth_server.tokens import generate_key
+from myauth_server.tokens import TokenSigner, generate_key
 
 ISSUER = "https://auth.example.com"
 USER = {"email": "Ama@example.com", "password": "correct horse"}
@@ -329,3 +330,16 @@ async def test_two_password_changes_at_once_cannot_both_win(client: AsyncClient)
         *(change(client, token, USER["password"], f"new password {n}") for n in range(4))
     )
     assert sorted(statuses) == [204, 403, 403, 403]
+
+
+def test_replacing_a_key_file() -> None:
+    old, new = generate_key(), generate_key()
+    settings = {"issuer": ISSUER, "audience": "demo-app", "ttl": timedelta(minutes=10)}
+    before = TokenSigner(old, **settings)  # type: ignore[arg-type]
+    during = TokenSigner(new, **settings, other_keys=[old])  # type: ignore[arg-type]
+    after = TokenSigner(new, **settings)  # type: ignore[arg-type]
+    token = before.issue("42", "s")
+    assert during.verify(token) == ("42", "s")
+    assert after.verify(token) is None
+    assert after.verify(during.issue("42", "s")) == ("42", "s")
+    assert len(during.jwks["keys"]) == 2

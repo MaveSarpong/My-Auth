@@ -1,5 +1,5 @@
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Annotated, Any
 
@@ -60,11 +60,12 @@ def create_app(
     key_pem: bytes,
     issuer: str,
     mailer: Mailer | None = None,
+    other_keys: Sequence[bytes] = (),
 ) -> FastAPI:
     """Self-hosted mode: one project, fixed for the life of the process."""
     redis = connect_redis(redis_url)
     passwords = Passwords()
-    project = Project(config, database_url, key_pem, issuer, redis)
+    project = Project(config, database_url, key_pem, issuer, redis, other_keys=other_keys)
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:

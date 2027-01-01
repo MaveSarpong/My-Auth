@@ -10,7 +10,7 @@ from myauth_db import SetupError, clean_url, database_url
 
 from myauth_server.admin import add_commands, run_tenants
 from myauth_server.app import create_app
-from myauth_server.encryption import Encryption, new_encryption_key
+from myauth_server.encryption import encryption_from_env, new_encryption_key
 from myauth_server.environment import redis_url, require_env
 from myauth_server.hosted import create_hosted_app
 from myauth_server.mail import mailer_from_env
@@ -30,7 +30,9 @@ def keygen(path: Path) -> int:
     return 0
 
 
-def run(config_path: Path, key_path: Path, issuer: str, host: str, port: int) -> int:
+def run(
+    config_path: Path, key_path: Path, other_keys: list[Path], issuer: str, host: str, port: int
+) -> int:
     try:
         config = load_config(config_path)
         app = create_app(
@@ -40,13 +42,14 @@ def run(config_path: Path, key_path: Path, issuer: str, host: str, port: int) ->
             key_path.read_bytes(),
             issuer,
             mailer_from_env(),
+            [path.read_bytes() for path in other_keys],
         )
     except (ConfigError, SetupError) as exc:
         for problem in exc.problems:
             print(f"  - {problem}", file=sys.stderr)
         return 1
     except (OSError, ValueError) as exc:
-        print(f"Could not load the signing key {key_path}: {exc}", file=sys.stderr)
+        print(f"Could not load a signing key: {exc}", file=sys.stderr)
         return 1
     uvicorn.run(app, host=host, port=port)
     return 0
@@ -57,7 +60,7 @@ def run_hosted(public_url: str, host: str, port: int) -> int:
         app = create_hosted_app(
             clean_url(require_env("MYAUTH_CONTROL_DATABASE_URL")),
             redis_url(),
-            Encryption(require_env("MYAUTH_ENCRYPTION_KEY")),
+            encryption_from_env(),
             public_url,
             mailer_from_env(),
         )
@@ -79,6 +82,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     run_parser = commands.add_parser("run", help="start the server for one project")
     run_parser.add_argument("--config", type=Path, default=Path("auth.yaml"))
     run_parser.add_argument("--key", type=Path, default=Path("signing.pem"))
+    run_parser.add_argument(
+        "--other-key",
+        type=Path,
+        action="append",
+        default=[],
+        help="also accept tokens signed with this key; used while replacing a key",
+    )
     run_parser.add_argument("--issuer", help="public URL of this server, written into tokens")
     run_parser.add_argument("--host", default="127.0.0.1")
     run_parser.add_argument("--port", type=int, default=8000)
@@ -102,4 +112,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     local_url = f"http://localhost:{args.port}"
     if args.command == "run-hosted":
         return run_hosted(args.public_url or local_url, args.host, args.port)
-    return run(args.config, args.key, args.issuer or local_url, args.host, args.port)
+    return run(
+        args.config, args.key, args.other_key, args.issuer or local_url, args.host, args.port
+    )
