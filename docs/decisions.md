@@ -29,6 +29,7 @@ from a 4-core, 8 GB development laptop, so they show scale, not production capac
 | 16 | Email links that work once, sent after the response | Failed sends are only logged | Built |
 | 17 | Changing a password needs the old one and ends other sessions | Other devices must log in again | Built |
 | 18 | The server deletes old rows itself | Theft can be noticed for a limited time only | Built |
+| 19 | Replace keys in steps, worked out from the time | A normal change takes over an hour | Built |
 
 ## Decisions
 
@@ -92,10 +93,8 @@ Tokens are signed with Ed25519. Each token also names the project it is for (`au
 - **Why:** with one shared secret, any app able to check a token could also forge
   one. The public key can only check. Naming the project stops a token for user 42
   of one app from working as user 42 of another.
-- **Trade-off:** anyone who gets `signing.pem` can sign in as anyone.
-- **Expected:** key rotation is not built, so replacing the key makes apps reject
-  current access tokens. Sessions survive, and apps recover by refreshing, but all
-  of them will refresh at about the same time.
+- **Trade-off:** anyone who gets `signing.pem` can sign in as anyone until the key is
+  replaced, as described in decision 19.
 - **Also:** the SDK fetches keys at most once every 5 seconds, so made-up tokens
   cannot be used to flood the auth server.
 
@@ -207,8 +206,8 @@ AES-256-GCM. The key comes from `MYAUTH_ENCRYPTION_KEY`, never from the database
 - **Trade-off:** someone who takes over the running server can read everything,
   because the server needs the key to work.
 - **Expected:** if the key is lost, every tenant must be added again with a new signing
-  key, so it needs its own backup, kept apart from the database's. Changing the key is
-  not built yet.
+  key, so it needs its own backup, kept apart from the database's. Decision 19
+  covers changing it.
 - **Also:** each value is tied to its tenant, so copying one tenant's encrypted
   database URL into another's row fails instead of quietly connecting them.
 
@@ -301,6 +300,35 @@ Every hour, and when it first connects, the server deletes what no longer does a
   With several servers, each one cleans up. That is wasteful but harmless.
 - **Limit:** hosted projects that nobody uses are not cleaned until their next request.
 
+### 19. Replace keys in steps, worked out from the time
+
+Apps cache our public keys for 5 minutes, and tokens outlive the moment they were signed.
+So a signing key is replaced in steps:
+
+| Time | New key | Old key |
+|---|---|---|
+| 0 | Published, not used yet | Signs |
+| 10 minutes | Signs | Published, so its tokens still work |
+| 75 minutes | Signs | Gone |
+
+- **Why steps:** swapping at once makes apps reject every current access token, and all
+  of them then refresh at about the same time.
+- **Why worked out from the time:** each key is stored with the time it starts signing,
+  and servers derive the rest. There is no background job that could stop halfway. The
+  database's clock is used, so servers with wrong clocks still agree.
+- **If a key has leaked:** `--now` skips the steps. Sessions survive, because refresh
+  tokens are random and not signed, but apps may accept the old key for about 5 minutes
+  more. The burst of refreshes is the price of stopping forged tokens.
+- **Trade-off:** a second normal change has to wait until the first one has finished.
+  `--now` always works.
+- **Encryption key:** the server can read secrets with an old key as well as the new one,
+  and `tenants reencrypt` rewrites them all in one transaction, so a failure changes
+  nothing. Old backups can still be read only with the old key.
+- **Not automatic:** keys change only when the operator runs the command. A schedule can
+  be added later by running the same command from one.
+- **Upgrading:** signing keys move to their own table in the control database, and older
+  server versions cannot read it. Stop the old servers before starting new ones.
+
 ## Changes made along the way
 
 | What happened | What we changed | Effect |
@@ -317,5 +345,4 @@ Every hour, and when it first connects, the server deletes what no longer does a
 
 Needed before public use:
 
-- Signing key and encryption key rotation
 - An audit log

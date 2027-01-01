@@ -41,7 +41,8 @@ uv run myauth-server tenants add auth.yaml
 uv run myauth-server run-hosted --public-url https://auth.example.com
 ```
 
-`tenants` also has `update`, `disable`, `enable` and `list`. Changes reach a running
+`tenants` also has `update`, `disable`, `enable`, `list` and the key commands
+[below](#replacing-keys). Changes reach a running
 server within 30 seconds. In the SDK, a project's issuer is its URL, such as
 `https://auth.example.com/t/shop-app`.
 
@@ -111,6 +112,39 @@ one address, and they will hit the limit together.
 
 If your frontend is on another domain, list it under `allowed_origins` in `auth.yaml`,
 or browsers will block its calls to the auth server.
+
+## Replacing keys
+
+**Signing key, hosted mode.** One command, and nobody is logged out:
+
+```
+uv run myauth-server tenants rotate-key shop-app
+```
+
+If the key has leaked, add `--now`. Apps then stop accepting the old key within about 5
+minutes, and recover by refreshing their tokens.
+
+**Signing key, one project.** Create the new key with `myauth-server keygen new.pem`, then:
+
+1. Restart with `--key signing.pem --other-key new.pem`, and wait 10 minutes so that
+   every app has seen the new key.
+2. Restart with `--key new.pem --other-key signing.pem`, and wait until the last old
+   access tokens expire. 65 minutes is always enough.
+3. Restart with `--key new.pem` and delete the old file.
+
+If the key has leaked, go straight to step 3.
+
+**Encryption key, hosted mode.** Create one with `myauth-server new-encryption-key`, then:
+
+1. Set `MYAUTH_ENCRYPTION_KEY` to the new key and `MYAUTH_OLD_ENCRYPTION_KEY` to the old
+   one, and restart every server.
+2. With the same two variables set, run `uv run myauth-server tenants reencrypt`.
+3. Remove `MYAUTH_OLD_ENCRYPTION_KEY` and restart. Keep the old key somewhere safe for as
+   long as you keep database backups made before the change.
+
+If someone may have both the old encryption key and a copy of the control database, this
+is not enough. Also change every project's database password (`tenants update`) and
+signing key (`tenants rotate-key --now`).
 
 ## Protect an app
 
