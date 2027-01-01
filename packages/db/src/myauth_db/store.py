@@ -16,6 +16,7 @@ import asyncpg
 from myauth_db.users_table import UsersTable
 
 ACQUIRE_SECONDS = 2
+CLEANUP_BATCH = 1000
 
 
 class DuplicateEmail(Exception):
@@ -58,6 +59,18 @@ class Store:
         u = self._users
         # We store lowercase, but existing rows may be mixed case. Trying both
         # spellings keeps the tenant's plain index on email usable.
+        return await self._find_user(
+            f"{u.email} = ANY($1::text[]) ORDER BY {u.email} = $2::text DESC LIMIT 1",
+            [email, email.lower()],
+            email,
+        )
+
+    async def find_user_by_id(self, user_id: str) -> User | None:
+        u = self._users
+        return await self._find_user(f"{u.id} = $1::text::{u.id_type}", user_id)
+
+    async def _find_user(self, condition: str, *values: object) -> User | None:
+        u = self._users
         async with self._connection() as conn:
             row = await conn.fetchrow(
                 f"""
@@ -66,11 +79,9 @@ class Store:
                        {f"coalesce({u.is_active}, false)" if u.is_active else "true"} AS is_active,
                        {f"coalesce({u.email_verified}, false)" if u.email_verified else "false"}
                            AS email_verified
-                FROM {u.table} WHERE {u.email} = ANY($1::text[])
-                ORDER BY {u.email} = $2::text DESC LIMIT 1
+                FROM {u.table} WHERE {condition}
                 """,  # noqa: S608
-                [email, email.lower()],
-                email,
+                *values,
             )
         return User(**row) if row else None
 
@@ -110,6 +121,60 @@ class Store:
                 user_id,
                 old,
             )
+
+    async def change_password(self, user_id: str, old: str, new: str, current_session: str) -> bool:
+        """Also ends every other session. False if the password just changed elsewhere."""
+        u = self._users
+        async with self._connection() as conn, conn.transaction():
+            changed = await conn.fetchval(
+                f"UPDATE {u.table} SET {u.password_hash} = $1 "  # noqa: S608
+                f"WHERE {u.id} = $2::text::{u.id_type} AND {u.password_hash} = $3 RETURNING true",
+                new,
+                user_id,
+                old,
+            )
+            if not changed:
+                return False
+            await conn.execute(
+                "UPDATE myauth.sessions SET revoked_at = now() "
+                "WHERE user_id = $1 AND id <> $2::text::uuid AND revoked_at IS NULL",
+                user_id,
+                current_session,
+            )
+            # A reset link sent earlier must not be able to undo this.
+            await conn.execute("DELETE FROM myauth.email_tokens WHERE user_id = $1", user_id)
+        return True
+
+    async def clean_up(self) -> None:
+        """Delete rows that no longer do anything, a batch at a time."""
+        # Sessions stay a day longer, in case a refresh is still using one.
+        await self._delete_batches(
+            "myauth.sessions",
+            "id",
+            "coalesce(revoked_at, expires_at) < now() - interval '1 day'",
+        )
+        # Used refresh tokens are how theft is noticed: the real user comes back with
+        # one. So they are kept for as long as that token would have been valid.
+        await self._delete_batches(
+            "myauth.refresh_tokens",
+            "token_hash",
+            "used_at < now() - $1::interval",
+            self._refresh_ttl,
+        )
+        await self._delete_batches("myauth.email_tokens", "token_hash", "expires_at < now()")
+
+    async def _delete_batches(self, table: str, key: str, condition: str, *values: object) -> None:
+        sql = (
+            # An array, not IN (...), or Postgres reads the whole table for every batch.
+            f"DELETE FROM {table} WHERE {key} = ANY(ARRAY("  # noqa: S608
+            f"SELECT {key} FROM {table} WHERE {condition} LIMIT {CLEANUP_BATCH}))"
+        )
+        deleted = CLEANUP_BATCH
+        while deleted == CLEANUP_BATCH:
+            # The connection goes back after each batch, so logins can use it.
+            async with self._connection() as conn:
+                result: str = await conn.execute(sql, *values)
+            deleted = int(result.removeprefix("DELETE "))
 
     async def start_session(self, user_id: str) -> Session:
         async with self._connection() as conn, conn.transaction():

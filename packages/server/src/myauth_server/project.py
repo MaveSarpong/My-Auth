@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 # After a failed connection, fail at once for this long instead of trying again.
 RETRY_SECONDS = 5
+CLEANUP_SECONDS = 60 * 60
 
 
 class Project:
@@ -38,6 +39,7 @@ class Project:
         self._max_connections = max_connections
         self._pool: Any = None
         self._store: Store | None = None
+        self._cleanup: asyncio.Task[None] | None = None
         self._failed_at = float("-inf")
         self._lock = asyncio.Lock()
 
@@ -52,6 +54,7 @@ class Project:
                 raise SetupError(["the database failed a moment ago"])
             try:
                 self._store = await self._connect()
+                self._cleanup = asyncio.create_task(self._clean_up_regularly(self._store))
             except Exception:
                 self._failed_at = time.monotonic()
                 raise
@@ -68,7 +71,19 @@ class Project:
         self._pool = pool
         return Store(pool, users, timedelta(days=self.config.tokens.refresh_ttl_days))
 
+    async def _clean_up_regularly(self, store: Store) -> None:
+        while True:
+            try:
+                await store.clean_up()
+            except Exception as exc:
+                # Nothing depends on this. The next round will catch up.
+                logger.warning("%s: cleanup failed: %s", self.config.project, type(exc).__name__)
+            await asyncio.sleep(CLEANUP_SECONDS)
+
     async def close(self) -> None:
         async with self._lock:
+            if self._cleanup:
+                self._cleanup.cancel()
+                await asyncio.gather(self._cleanup, return_exceptions=True)
             if self._pool:
                 await self._pool.close()

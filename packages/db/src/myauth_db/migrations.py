@@ -37,6 +37,12 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX ON myauth.email_tokens (user_id);
     """,
+    # These let cleanup find old rows without reading whole tables.
+    """
+    CREATE INDEX ON myauth.sessions (coalesce(revoked_at, expires_at));
+    CREATE INDEX ON myauth.refresh_tokens (used_at);
+    CREATE INDEX ON myauth.email_tokens (expires_at);
+    """,
 ]
 
 _LOCK_ID = 7239105518  # arbitrary; stops two migrate runs from overlapping

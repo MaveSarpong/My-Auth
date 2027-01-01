@@ -282,3 +282,50 @@ async def test_pages_can_read_a_lockout(client: AsyncClient) -> None:
     assert response.status_code == 429
     assert response.headers["access-control-allow-origin"] == "https://shop.example.com"
     assert response.headers["access-control-expose-headers"] == "Retry-After"
+
+
+async def change(client: AsyncClient, token: str, current: str, new: str) -> int:
+    response = await client.post(
+        "/change-password",
+        json={"current_password": current, "new_password": new},
+        headers={"Authorization": f"Bearer {token}"},
+    )
+    return response.status_code
+
+
+async def test_changing_the_password_keeps_only_this_session(client: AsyncClient) -> None:
+    here = await sign_in(client)
+    elsewhere = (await client.post("/login", json=USER)).json()
+    assert await change(client, here["access_token"], USER["password"], "battery staple") == 204
+    assert (await refresh(client, elsewhere["refresh_token"])).status_code == 401
+    assert (await refresh(client, here["refresh_token"])).status_code == 200
+    assert (await client.post("/login", json=USER)).status_code == 401
+    new = {**USER, "password": "battery staple"}
+    assert (await client.post("/login", json=new)).status_code == 200
+
+
+async def test_changing_the_password_needs_a_token_and_the_old_password(
+    client: AsyncClient, db: Any
+) -> None:
+    token = (await sign_in(client))["access_token"]
+    assert await change(client, "forged", USER["password"], "battery staple") == 401
+    assert await change(client, token, "wrong", "battery staple") == 403
+    assert await change(client, token, USER["password"], "short") == 422
+    no_header = {"current_password": USER["password"], "new_password": "battery staple"}
+    assert (await client.post("/change-password", json=no_header)).status_code == 401
+    await db.execute("UPDATE app_users SET active = false")
+    assert await change(client, token, USER["password"], "battery staple") == 401
+
+
+async def test_a_stolen_access_token_does_not_allow_endless_guesses(client: AsyncClient) -> None:
+    token = (await sign_in(client))["access_token"]
+    statuses = [await change(client, token, f"guess {n}", "battery staple") for n in range(11)]
+    assert statuses == [403] * 10 + [429]
+
+
+async def test_two_password_changes_at_once_cannot_both_win(client: AsyncClient) -> None:
+    token = (await sign_in(client))["access_token"]
+    statuses = await asyncio.gather(
+        *(change(client, token, USER["password"], f"new password {n}") for n in range(4))
+    )
+    assert sorted(statuses) == [204, 403, 403, 403]

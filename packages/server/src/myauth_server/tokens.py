@@ -49,3 +49,17 @@ class TokenSigner:
             "exp": now + self.ttl_seconds,
         }
         return jwt.encode(claims, self._key, algorithm=ALGORITHM, headers={"kid": self._kid})
+
+    def verify(self, token: str) -> tuple[str, str] | None:
+        """The user ID and session ID, or None if we did not issue this or it expired."""
+        try:
+            claims = jwt.decode(
+                token,
+                self._key.public_key(),
+                algorithms=[ALGORITHM],
+                audience=self._audience,
+                issuer=self._issuer,
+            )
+        except jwt.PyJWTError:
+            return None
+        return claims["sub"], claims["sid"]

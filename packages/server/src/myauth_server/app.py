@@ -1,13 +1,14 @@
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Any
+from typing import Annotated, Any
 
 import asyncpg
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from myauth_config import AuthConfig
 from myauth_db import DuplicateEmail, Session, SetupError
 from pydantic import BaseModel, Field
@@ -18,7 +19,7 @@ from myauth_server.limits import PER_EMAIL, TooManyAttempts
 from myauth_server.mail import Mailer
 from myauth_server.passwords import Busy, Passwords, needs_upgrade
 from myauth_server.project import Project
-from myauth_server.requests import Registration, Text, limit_address
+from myauth_server.requests import NewPassword, Registration, Text, limit_address
 
 logger = logging.getLogger(__name__)
 
@@ -26,6 +27,11 @@ logger = logging.getLogger(__name__)
 class Credentials(BaseModel):
     email: Text  # not EmailStr: existing users may have odd addresses
     password: str = Field(min_length=1, max_length=256)
+
+
+class PasswordChange(BaseModel):
+    current_password: str = Field(min_length=1, max_length=256)
+    new_password: NewPassword
 
 
 class RefreshToken(BaseModel):
@@ -120,7 +126,7 @@ def project_app(
         CORSMiddleware,
         allow_origins=project.config.allowed_origins,
         allow_methods=["POST"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "Authorization"],
         expose_headers=["Retry-After"],  # so pages can say how long to wait
     )
     add_error_handlers(app)
@@ -172,6 +178,29 @@ def project_app(
                 upgraded = await passwords.hash(name, body.password)
                 await store.replace_password_hash(user.id, stored, upgraded)
             return token_pair(await store.start_session(user.id), response)
+
+        @app.post("/change-password", status_code=204)
+        async def change_password(
+            body: PasswordChange,
+            request: Request,
+            access_token: Annotated[HTTPAuthorizationCredentials, Depends(HTTPBearer())],
+        ) -> None:
+            await limit_address(project, request)
+            signed_in = project.signer.verify(access_token.credentials)
+            store = await project.store()
+            user = await store.find_user_by_id(signed_in[0]) if signed_in else None
+            if signed_in is None or user is None or not user.is_active:
+                raise HTTPException(401, "Not authenticated")
+            # Shares the login lockout, or a stolen access token would allow more guesses.
+            await project.limiter.count(PER_EMAIL, user.email)
+            old = user.password_hash
+            # 403, not 401: apps react to a 401 by refreshing and trying again.
+            if not await passwords.verify(name, body.current_password, old) or old is None:
+                raise HTTPException(403, "Current password is wrong")
+            new = await passwords.hash(name, body.new_password)
+            if not await store.change_password(user.id, old, new, signed_in[1]):
+                raise HTTPException(403, "Current password is wrong")
+            await project.limiter.clear(PER_EMAIL, user.email)
 
     @app.post("/refresh")
     async def refresh(body: RefreshToken, response: Response) -> TokenPair:
