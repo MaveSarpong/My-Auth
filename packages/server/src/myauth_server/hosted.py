@@ -5,11 +5,11 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import asyncpg
 from fastapi import FastAPI, HTTPException
-from myauth_db import migrate, open_pool
+from myauth_db import SetupError, migrate, open_pool
 from redis.asyncio import Redis
 from starlette.types import Receive, Scope, Send
 
@@ -70,17 +70,25 @@ class Projects:
             return loaded.app
         try:
             tenant = await self._registry.get(name)
-        except (OSError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
+        except (OSError, SetupError, asyncpg.PostgresError, asyncpg.InterfaceError) as exc:
             if loaded is None:
                 raise
-            # The control database is down. Projects already running should not be.
+            # The control database is down, or the encryption key does not fit it.
+            # Projects that are already running should not be affected.
             logger.error("could not recheck %s: %s", name, type(exc).__name__)
             loaded.checked_at = time.monotonic()
             return loaded.app
 
         # Nothing below waits, so simultaneous requests cannot load a project twice.
         loaded = self._loaded.get(name)
-        if loaded and loaded.tenant == tenant:
+        if (
+            loaded
+            and tenant
+            and replace(tenant, signing_keys=()) == replace(loaded.tenant, signing_keys=())
+        ):
+            if tenant.signing_keys != loaded.tenant.signing_keys:
+                loaded.project.set_keys(tenant.signing_keys[0], tenant.signing_keys[1:])
+            loaded.tenant = tenant
             loaded.checked_at = time.monotonic()
             return loaded.app
         if loaded:
@@ -90,10 +98,11 @@ class Projects:
         project = Project(
             tenant.config,
             tenant.database_url,
-            tenant.signing_key,
+            tenant.signing_keys[0],
             f"{self._public_url}/t/{name}",
             self._redis,
             CONNECTIONS_PER_PROJECT,
+            tenant.signing_keys[1:],
         )
         app = project_app(project, self._passwords, self._mailer)
         self._loaded[name] = _Loaded(tenant, project, app, time.monotonic())

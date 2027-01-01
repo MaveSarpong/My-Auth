@@ -4,11 +4,12 @@ from typing import Any
 
 import asyncpg
 import httpx
+import jwt
 import pytest
 from httpx import ASGITransport, AsyncClient
 from myauth_config import parse_config
 from myauth_db import migrate, store
-from myauth_sdk import InvalidToken, Verifier
+from myauth_sdk import InvalidToken, Verifier, verifier
 from myauth_server import hosted
 from myauth_server.encryption import Encryption, new_encryption_key
 from myauth_server.hosted import create_hosted_app
@@ -203,3 +204,38 @@ async def test_a_frozen_database_fails_soon_instead_of_piling_up(
     await conn.close()
     assert {response.status_code for response in responses} == {503}
     assert (await server.post("shop-app", "login", {**USER, "email": "b@c.d"})).status_code == 401
+
+
+async def test_rotating_keys_logs_nobody_out(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hosted, "RECHECK_SECONDS", 0)
+    monkeypatch.setattr(verifier, "RETRY_SECONDS", 0)
+    app = server.verifier("shop-app")
+    before = await server.sign_in("shop-app")
+    await app.verify(before["access_token"])
+
+    await server.registry.rotate_key("shop-app", now=False)
+    await server.control.execute(
+        "UPDATE myauth_control.signing_keys SET signs_from = signs_from - interval '11 minutes'"
+    )
+    after = (await server.post("shop-app", "login")).json()
+    key_ids = {jwt.get_unverified_header(t["access_token"])["kid"] for t in (before, after)}
+    assert len(key_ids) == 2
+    for tokens in (before, after):
+        assert (await app.verify(tokens["access_token"])).id == "1"
+
+
+async def test_a_leaked_key_stops_working_but_sessions_survive(
+    server: Server, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(hosted, "RECHECK_SECONDS", 0)
+    monkeypatch.setattr(verifier, "RETRY_SECONDS", 0)
+    tokens = await server.sign_in("shop-app")
+    await server.registry.rotate_key("shop-app", now=True)
+    app = server.verifier("shop-app")
+    with pytest.raises(InvalidToken):
+        await app.verify(tokens["access_token"])
+    body = {"refresh_token": tokens["refresh_token"]}
+    renewed = (await server.post("shop-app", "refresh", body)).json()
+    assert (await app.verify(renewed["access_token"])).id == "1"
