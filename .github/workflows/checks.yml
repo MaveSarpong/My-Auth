@@ -25,3 +25,12 @@ jobs:
       - run: uv run mypy
       - run: docker compose up -d --wait
       - run: uv run pytest
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: docker build -t myauth .
+      - run: docker run --rm myauth myauth-server --help
+      - run: docker run --rm myauth myauth --help

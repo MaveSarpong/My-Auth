@@ -62,6 +62,32 @@ uv run myauth-server run-hosted --public-url https://auth.example.com
 server within 30 seconds. In the SDK, a project's issuer is its URL, such as
 `https://auth.example.com/t/shop-app`.
 
+## Run it with Docker
+
+The image contains both commands, `myauth-server` and `myauth`. By default it starts
+hosted mode on port 8000. Put the variables above in a file that stays out of git, such
+as `.env`, and tell the server its public URL:
+
+```
+docker build -t myauth .
+docker run --env-file .env -p 8000:8000 myauth \
+  myauth-server run-hosted --host 0.0.0.0 --public-url https://auth.example.com
+```
+
+Commands run in `/work`, so mount your files there, for example to add a project:
+
+```
+docker run --rm --env-file .env -v ./auth.yaml:/work/auth.yaml:ro myauth \
+  myauth-server tenants add
+```
+
+If you limit the container's CPU, also set `MYAUTH_PASSWORD_WORKERS` to the number of
+cores it gets. The server hashes that many passwords at once, with 64 MiB of memory for
+each, and would otherwise count every core of the machine.
+
+Inside a container, `localhost` means the container itself, so the database and Redis
+URLs need another host name.
+
 ## Endpoints
 
 | Endpoint | Body |
