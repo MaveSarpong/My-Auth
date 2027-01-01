@@ -31,6 +31,7 @@ from a 4-core, 8 GB development laptop, so they show scale, not production capac
 | 18 | The server deletes old rows itself | Theft can be noticed for a limited time only | Built |
 | 19 | Replace keys in steps, worked out from the time | A normal change takes over an hour | Built |
 | 20 | Keep the audit log in the tenant's database | Tenants can edit it | Built |
+| 21 | Put a version in the URLs | Old versions must be kept running | Built |
 
 ## Decisions
 
@@ -350,6 +351,20 @@ Logins, failed logins, lockouts, password changes and ended sessions are recorde
   login limits cap how many one address can add.
 - **Upgrading:** this adds a table, so every project's database needs `myauth migrate`
   before the new server will use it.
+
+### 21. Put a version in the URLs
+
+The endpoints that apps call start with `/v1`, such as `/v1/login`.
+
+- **Why now:** adding it after deployment would itself break every app.
+- **Why in the URL, not a header:** it is easy to see in logs and to try by hand.
+- **What needs a new version:** removing or renaming a field, or changing what an answer
+  means. New endpoints and new optional fields go into `/v1`.
+- **No version on** the public keys and `/health`. The SDK and monitoring look for them at
+  fixed addresses, and the key format is a standard.
+- **Trade-off:** once there is a `/v2`, both must work until every app has moved.
+- **Limit:** this covers requests, not access tokens. Every app reads those, so a change to
+  their contents has to work with the SDK versions already in use.
 
 ## Changes made along the way
 

@@ -41,7 +41,7 @@ user IDs come from a `serial` column, also grant `USAGE` on its sequence.
 
 ## Run it for many projects
 
-Hosted mode serves each project at its own URL, such as `/t/shop-app/login`. It needs:
+Hosted mode serves each project at its own URL, such as `/t/shop-app/v1/login`. It needs:
 
 | Variable | Purpose |
 |---|---|
@@ -66,21 +66,23 @@ server within 30 seconds. In the SDK, a project's issuer is its URL, such as
 
 | Endpoint | Body |
 |---|---|
-| `POST /register` | `email`, `password` |
-| `POST /login` | `email`, `password` |
-| `POST /refresh` | `refresh_token` |
-| `POST /logout` | `refresh_token` |
-| `POST /change-password` | `current_password`, `new_password`, with an `Authorization: Bearer` access token |
+| `POST /v1/register` | `email`, `password` |
+| `POST /v1/login` | `email`, `password` |
+| `POST /v1/refresh` | `refresh_token` |
+| `POST /v1/logout` | `refresh_token` |
+| `POST /v1/change-password` | `current_password`, `new_password`, with an `Authorization: Bearer` access token |
 | `GET /.well-known/jwks.json` | |
+
+Within `/v1` we only add things. A change that would break your app gets a new version.
 
 With email set up, there are also:
 
 | Endpoint | Body |
 |---|---|
-| `POST /verify-email` | `token` |
-| `POST /resend-verification` | `email` |
-| `POST /forgot-password` | `email` |
-| `POST /reset-password` | `token`, `password` |
+| `POST /v1/verify-email` | `token` |
+| `POST /v1/resend-verification` | `email` |
+| `POST /v1/forgot-password` | `email` |
+| `POST /v1/reset-password` | `token`, `password` |
 
 ## Email verification and password reset
 
@@ -110,15 +112,15 @@ page sends that token to us:
 
 ```js
 const token = new URLSearchParams(location.hash.slice(1)).get("token");
-await fetch("https://auth.example.com/verify-email", {
+await fetch("https://auth.example.com/v1/verify-email", {
   method: "POST",
   headers: { "Content-Type": "application/json" },
   body: JSON.stringify({ token }),
 });
 ```
 
-The reset page asks for a new password and sends it along to `/reset-password`. With
-email on, users cannot log in until their address is verified (403), and `/register`
+The reset page asks for a new password and sends it along to `/v1/reset-password`. With
+email on, users cannot log in until their address is verified (403), and `/v1/register`
 gives the same answer whether or not the address already has an account.
 
 Too many tries get a 429 with `Retry-After`: 30 a minute from one address, and 10
@@ -205,7 +207,8 @@ your app, so the auth server is not called on each request.
 
 ## Checks
 
-Tests need Docker. They create and drop their own databases.
+Tests need Docker. They create and drop their own databases. GitHub runs all of this on
+every push, with Python 3.12 and 3.14.
 
 ```
 docker compose up -d --wait
