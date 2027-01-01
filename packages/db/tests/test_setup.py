@@ -12,14 +12,15 @@ from myauth_db import (
     open_pool,
     pending_migrations,
 )
+from myauth_db.migrations import MIGRATIONS
 
 
 async def test_migrate_is_repeatable_and_safe_to_run_twice_at_once(database: str) -> None:
     first, second = [await asyncpg.connect(database) for _ in range(2)]
     try:
-        assert await pending_migrations(first) == 1
+        assert await pending_migrations(first) == len(MIGRATIONS)
         applied = await asyncio.gather(migrate(first), migrate(second))
-        assert sorted(applied) == [0, 1]
+        assert sorted(applied) == [0, len(MIGRATIONS)]
         assert await pending_migrations(first) == 0
     finally:
         await first.close()

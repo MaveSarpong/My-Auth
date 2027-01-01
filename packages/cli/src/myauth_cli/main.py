@@ -43,6 +43,12 @@ tokens:
 # Websites whose pages may log in from the browser. Not needed for the same domain.
 allowed_origins:
   - http://localhost:3000
+
+# Email verification and password reset. Needs users.fields.email_verified.
+# email:
+#   sender_name: My App
+#   verify_url: http://localhost:3000/verify-email      # your pages; see the README
+#   reset_url: http://localhost:3000/reset-password
 """
 
 

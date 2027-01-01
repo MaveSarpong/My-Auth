@@ -1,40 +1,35 @@
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
-from typing import Annotated, Any
+from typing import Any
 
 import asyncpg
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from myauth_config import AuthConfig
 from myauth_db import DuplicateEmail, Session, SetupError
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, Field
 from redis.asyncio import Redis
 
-from myauth_server.limits import PER_ADDRESS, PER_EMAIL, TooManyAttempts, address_group
+from myauth_server.email_routes import add_email_routes
+from myauth_server.limits import PER_EMAIL, TooManyAttempts
+from myauth_server.mail import Mailer
 from myauth_server.passwords import Busy, Passwords, needs_upgrade
 from myauth_server.project import Project
+from myauth_server.requests import Registration, Text, limit_address
 
 logger = logging.getLogger(__name__)
 
-# Postgres text cannot hold NUL characters.
-_Text = Annotated[str, Field(min_length=1, max_length=320, pattern=r"^[^\x00]+$")]
-
-
-class Registration(BaseModel):
-    email: EmailStr
-    password: str = Field(min_length=8, max_length=256)
-
 
 class Credentials(BaseModel):
-    email: _Text  # not EmailStr: existing users may have odd addresses
+    email: Text  # not EmailStr: existing users may have odd addresses
     password: str = Field(min_length=1, max_length=256)
 
 
 class RefreshToken(BaseModel):
-    refresh_token: _Text
+    refresh_token: Text
 
 
 class Registered(BaseModel):
@@ -53,7 +48,12 @@ def connect_redis(url: str) -> Redis:
 
 
 def create_app(
-    config: AuthConfig, database_url: str, redis_url: str, key_pem: bytes, issuer: str
+    config: AuthConfig,
+    database_url: str,
+    redis_url: str,
+    key_pem: bytes,
+    issuer: str,
+    mailer: Mailer | None = None,
 ) -> FastAPI:
     """Self-hosted mode: one project, fixed for the life of the process."""
     redis = connect_redis(redis_url)
@@ -70,7 +70,7 @@ def create_app(
             passwords.close()
             await redis.aclose()
 
-    return project_app(project, passwords, lifespan)
+    return project_app(project, passwords, mailer, lifespan)
 
 
 def add_error_handlers(app: FastAPI) -> None:
@@ -110,6 +110,7 @@ def add_error_handlers(app: FastAPI) -> None:
 def project_app(
     project: Project,
     passwords: Passwords,
+    mailer: Mailer | None = None,
     lifespan: Callable[[FastAPI], AbstractAsyncContextManager[None]] | None = None,
 ) -> FastAPI:
     """The login endpoints for one project."""
@@ -132,25 +133,29 @@ def project_app(
             expires_in=project.signer.ttl_seconds,
         )
 
-    async def limit_address(request: Request) -> None:
-        host = request.client.host if request.client else "unknown"
-        await project.limiter.count(PER_ADDRESS, address_group(host))
+    email = project.config.email
+    if email:
+        if mailer is None:
+            raise SetupError(["this project sends email, so SMTP_HOST must be set"])
+        add_email_routes(app, project, passwords, email, mailer)
+    elif project.config.auth.password:
+        # Without email there is no way to keep this private: the caller has to be
+        # told that the address is taken.
+        @app.post("/register", status_code=201)
+        async def register(body: Registration, request: Request) -> Registered:
+            await limit_address(project, request)
+            store = await project.store()
+            password_hash = await passwords.hash(name, body.password)
+            try:
+                return Registered(id=await store.create_user(body.email, password_hash))
+            except DuplicateEmail:
+                raise HTTPException(409, "Email already registered") from None
 
     if project.config.auth.password:
 
-        @app.post("/register", status_code=201, dependencies=[Depends(limit_address)])
-        async def register(body: Registration) -> Registered:
-            store = await project.store()
-            try:
-                user_id = await store.create_user(
-                    body.email, await passwords.hash(name, body.password)
-                )
-            except DuplicateEmail:
-                raise HTTPException(409, "Email already registered") from None
-            return Registered(id=user_id)
-
-        @app.post("/login", dependencies=[Depends(limit_address)])
-        async def login(body: Credentials, response: Response) -> TokenPair:
+        @app.post("/login")
+        async def login(body: Credentials, request: Request, response: Response) -> TokenPair:
+            await limit_address(project, request)
             # Counted before checking, so parallel guesses cannot slip through.
             await project.limiter.count(PER_EMAIL, body.email)
             store = await project.store()
@@ -161,6 +166,8 @@ def project_app(
             if not correct or user is None or stored is None or not user.is_active:
                 raise HTTPException(401, "Invalid email or password")
             await project.limiter.clear(PER_EMAIL, body.email)
+            if email and not user.email_verified:
+                raise HTTPException(403, "Confirm your email address first")
             if needs_upgrade(stored):
                 upgraded = await passwords.hash(name, body.password)
                 await store.replace_password_hash(user.id, stored, upgraded)

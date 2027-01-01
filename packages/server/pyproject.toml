@@ -4,6 +4,7 @@ version = "0.1.0"
 description = "The auth server."
 requires-python = ">=3.12"
 dependencies = [
+    "aiosmtplib>=4",
     "argon2-cffi>=25.1",
     "bcrypt>=5.0",
     "cryptography>=46",

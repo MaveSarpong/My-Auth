@@ -21,6 +21,8 @@ PER_ADDRESS = Limit("address", attempts=30, seconds=60)
 # Account lockout. Keyed on the email typed in, whether or not it has an account,
 # so being locked out does not reveal which emails are registered.
 PER_EMAIL = Limit("email", attempts=10, seconds=15 * 60)
+# So that nobody can fill a person's inbox through us.
+PER_INBOX = Limit("inbox", attempts=5, seconds=60 * 60)
 
 
 class TooManyAttempts(Exception):

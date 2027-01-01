@@ -25,8 +25,10 @@ class DuplicateEmail(Exception):
 @dataclass(frozen=True)
 class User:
     id: str
+    email: str
     password_hash: str | None
     is_active: bool
+    email_verified: bool
 
 
 @dataclass(frozen=True)
@@ -60,7 +62,10 @@ class Store:
             row = await conn.fetchrow(
                 f"""
                 SELECT {u.id}::text AS id, {u.password_hash or "NULL"} AS password_hash,
-                       {f"coalesce({u.is_active}, false)" if u.is_active else "true"} AS is_active
+                       {u.email}::text AS email,
+                       {f"coalesce({u.is_active}, false)" if u.is_active else "true"} AS is_active,
+                       {f"coalesce({u.email_verified}, false)" if u.email_verified else "false"}
+                           AS email_verified
                 FROM {u.table} WHERE {u.email} = ANY($1::text[])
                 ORDER BY {u.email} = $2::text DESC LIMIT 1
                 """,  # noqa: S608
@@ -149,6 +154,66 @@ class Store:
     async def end_session(self, refresh_token: str) -> None:
         async with self._connection() as conn:
             await self._revoke(conn, _digest(refresh_token))
+
+    async def create_email_token(self, user: User, purpose: str, ttl: timedelta) -> str:
+        token = secrets.token_urlsafe(32)
+        async with self._connection() as conn:
+            await conn.execute(
+                "INSERT INTO myauth.email_tokens (token_hash, purpose, user_id, email, expires_at) "
+                "VALUES ($1, $2, $3, $4, now() + $5::interval)",
+                _digest(token),
+                purpose,
+                user.id,
+                user.email,
+                ttl,
+            )
+        return token
+
+    async def verify_email(self, token: str) -> bool:
+        async with self._connection() as conn, conn.transaction():
+            return await self._use_email_token(conn, token, "verify") is not None
+
+    async def reset_password(self, token: str, password_hash: str) -> str | None:
+        """Returns the user's email, or None if the token is not valid."""
+        async with self._connection() as conn, conn.transaction():
+            used = await self._use_email_token(conn, token, "reset", password_hash)
+            if used is None:
+                return None
+            user_id, email = used
+            # Whoever knew the old password must not stay signed in.
+            await conn.execute(
+                "UPDATE myauth.sessions SET revoked_at = now() "
+                "WHERE user_id = $1 AND revoked_at IS NULL",
+                user_id,
+            )
+            return email
+
+    async def _use_email_token(
+        self, conn: Any, token: str, purpose: str, password_hash: str | None = None
+    ) -> tuple[str, str] | None:
+        """Both kinds of link prove that the user owns the address, so both verify it."""
+        u = self._users
+        row = await conn.fetchrow(
+            "DELETE FROM myauth.email_tokens "
+            "WHERE token_hash = $1 AND purpose = $2 AND expires_at > now() "
+            "RETURNING user_id, email",
+            _digest(token),
+            purpose,
+        )
+        if row is None:
+            return None
+        user_id, email = row["user_id"], row["email"]
+        updated = await conn.fetchval(
+            f"UPDATE {u.table} SET {u.email_verified} = true, "  # noqa: S608
+            f"{u.password_hash} = coalesce($3, {u.password_hash}) "
+            f"WHERE {u.id} = $1::text::{u.id_type} AND {u.email} = $2 RETURNING true",
+            user_id,
+            email,
+            password_hash,
+        )
+        # Other links sent to this user are now out of date.
+        await conn.execute("DELETE FROM myauth.email_tokens WHERE user_id = $1", user_id)
+        return (user_id, email) if updated else None
 
     async def _is_active(self, conn: Any, user_id: str) -> bool:
         u = self._users

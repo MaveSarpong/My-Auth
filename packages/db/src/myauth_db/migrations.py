@@ -26,6 +26,17 @@ MIGRATIONS: list[str] = [
     );
     CREATE INDEX ON myauth.refresh_tokens (session_id);
     """,
+    """
+    CREATE TABLE myauth.email_tokens (
+        token_hash bytea PRIMARY KEY,
+        purpose text NOT NULL,
+        user_id text NOT NULL,
+        -- The link stops working if the user's address changes in the meantime.
+        email text NOT NULL,
+        expires_at timestamptz NOT NULL
+    );
+    CREATE INDEX ON myauth.email_tokens (user_id);
+    """,
 ]
 
 _LOCK_ID = 7239105518  # arbitrary; stops two migrate runs from overlapping

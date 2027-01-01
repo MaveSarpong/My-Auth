@@ -15,6 +15,7 @@ from starlette.types import Receive, Scope, Send
 
 from myauth_server.app import add_error_handlers, connect_redis, project_app
 from myauth_server.encryption import Encryption
+from myauth_server.mail import Mailer
 from myauth_server.passwords import Passwords
 from myauth_server.project import Project
 from myauth_server.registry import MIGRATIONS, SCHEMA, Registry, Tenant
@@ -42,11 +43,17 @@ class Projects:
     """
 
     def __init__(
-        self, registry: Registry, passwords: Passwords, redis: Redis, public_url: str
+        self,
+        registry: Registry,
+        passwords: Passwords,
+        redis: Redis,
+        public_url: str,
+        mailer: Mailer | None = None,
     ) -> None:
         self._registry = registry
         self._passwords = passwords
         self._redis = redis
+        self._mailer = mailer
         self._public_url = public_url.rstrip("/")
         self._loaded: dict[str, _Loaded] = {}
         self._closing: set[asyncio.Task[None]] = set()
@@ -88,7 +95,7 @@ class Projects:
             self._redis,
             CONNECTIONS_PER_PROJECT,
         )
-        app = project_app(project, self._passwords)
+        app = project_app(project, self._passwords, self._mailer)
         self._loaded[name] = _Loaded(tenant, project, app, time.monotonic())
         return app
 
@@ -105,7 +112,11 @@ class Projects:
 
 
 def create_hosted_app(
-    control_url: str, redis_url: str, encryption: Encryption, public_url: str
+    control_url: str,
+    redis_url: str,
+    encryption: Encryption,
+    public_url: str,
+    mailer: Mailer | None = None,
 ) -> FastAPI:
     projects: Projects
 
@@ -115,7 +126,7 @@ def create_hosted_app(
         pool = await open_pool(control_url)
         passwords = Passwords()
         redis = connect_redis(redis_url)
-        projects = Projects(Registry(pool, encryption), passwords, redis, public_url)
+        projects = Projects(Registry(pool, encryption), passwords, redis, public_url, mailer)
         try:
             async with pool.acquire() as conn:
                 await migrate(conn, MIGRATIONS, SCHEMA)

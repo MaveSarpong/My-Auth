@@ -13,6 +13,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validat
 _IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,62}")  # 63 is Postgres' length limit
 _ENV_NAME = re.compile(r"[A-Z_][A-Z0-9_]*")
 _ORIGIN = re.compile(r"(https://[a-z0-9.-]+|http://(localhost|127\.0\.0\.1))(:[0-9]+)?")
+_PAGE = re.compile(_ORIGIN.pattern + r"(/[A-Za-z0-9._~/-]*)?")
 _PROJECT = re.compile(r"[a-z][a-z0-9-]{1,38}[a-z0-9]")
 
 
@@ -49,9 +50,27 @@ def _check_origin(value: str) -> str:
     return value
 
 
+def _check_page(value: str) -> str:
+    if not _PAGE.fullmatch(value):
+        raise ValueError(
+            "must look like https://shop.example.com/verify, with nothing after a ? or #. "
+            "http is only allowed for localhost"
+        )
+    return value
+
+
+def _check_sender_name(value: str) -> str:
+    # Shown to users in emails we send, so no links and nothing that breaks headers.
+    if not (1 <= len(value) <= 60 and value.isprintable()) or "/" in value:
+        raise ValueError("must be 1 to 60 ordinary characters on one line, without slashes")
+    return value
+
+
 Identifier = Annotated[str, AfterValidator(_check_identifier)]
 EnvName = Annotated[str, AfterValidator(_check_env_name)]
 Origin = Annotated[str, AfterValidator(_check_origin)]
+Page = Annotated[str, AfterValidator(_check_page)]
+SenderName = Annotated[str, AfterValidator(_check_sender_name)]
 ProjectSlug = Annotated[str, AfterValidator(_check_project)]
 
 
@@ -106,6 +125,17 @@ class Tokens(_Section):
     refresh_ttl_days: int = Field(default=30, ge=1, le=90)
 
 
+class Email(_Section):
+    """Turns on email verification and password reset.
+
+    The links in emails open the project's own pages, which pass the token on to us.
+    """
+
+    sender_name: SenderName
+    verify_url: Page
+    reset_url: Page
+
+
 class AuthConfig(_Section):
     version: Literal[1]
     project: ProjectSlug
@@ -115,6 +145,7 @@ class AuthConfig(_Section):
     tokens: Tokens = Tokens()
     # Websites whose pages may call the auth server from a browser (CORS).
     allowed_origins: list[Origin] = []
+    email: Email | None = None
 
     @model_validator(mode="after")
     def _login_methods_are_usable(self) -> Self:
@@ -122,4 +153,8 @@ class AuthConfig(_Section):
             raise ValueError("enable at least one login method under auth")
         if self.auth.password and self.users.fields.password_hash is None:
             raise ValueError("auth.password is on, so users.fields.password_hash is required")
+        if self.email and not self.auth.password:
+            raise ValueError("email needs auth.password to be on")
+        if self.email and self.users.fields.email_verified is None:
+            raise ValueError("email is set up, so users.fields.email_verified is required")
         return self

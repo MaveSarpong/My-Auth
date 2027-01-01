@@ -127,3 +127,36 @@ def test_origins_default_to_none_and_accept_real_sites() -> None:
 def test_unsafe_or_unusable_origins_are_rejected(origin: str) -> None:
     with pytest.raises(ConfigError, match="allowed_origins.0: must look like"):
         parse_with("allowed_origins", [origin])
+
+
+EMAIL = {
+    "sender_name": "My Shop",
+    "verify_url": "https://shop.example.com/verify",
+    "reset_url": "http://localhost:3000/reset",
+}
+
+
+def test_email_needs_somewhere_to_record_verification() -> None:
+    with pytest.raises(ConfigError, match="email_verified is required"):
+        parse_with("email", EMAIL)
+    data = copy.deepcopy(VALID)
+    data["users"]["fields"]["email_verified"] = "verified"
+    data["email"] = EMAIL
+    assert parse_config(yaml.safe_dump(data)).email is not None
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("verify_url", "http://shop.example.com/verify"),
+        ("verify_url", "https://shop.example.com/verify?next=x"),
+        ("verify_url", "https://shop.example.com@evil.example/verify"),
+        ("reset_url", "javascript:alert(1)"),
+        ("sender_name", "Shop\nBcc: everyone@example.com"),
+        ("sender_name", "Visit https://evil.example"),
+        ("sender_name", ""),
+    ],
+)
+def test_unsafe_email_settings_are_rejected(key: str, value: str) -> None:
+    with pytest.raises(ConfigError, match=f"email.{key}: must"):
+        parse_with("email", {**EMAIL, key: value})

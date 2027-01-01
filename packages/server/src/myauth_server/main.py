@@ -13,6 +13,7 @@ from myauth_server.app import create_app
 from myauth_server.encryption import Encryption, new_encryption_key
 from myauth_server.environment import redis_url, require_env
 from myauth_server.hosted import create_hosted_app
+from myauth_server.mail import mailer_from_env
 from myauth_server.tokens import generate_key
 
 
@@ -32,7 +33,14 @@ def keygen(path: Path) -> int:
 def run(config_path: Path, key_path: Path, issuer: str, host: str, port: int) -> int:
     try:
         config = load_config(config_path)
-        app = create_app(config, database_url(config), redis_url(), key_path.read_bytes(), issuer)
+        app = create_app(
+            config,
+            database_url(config),
+            redis_url(),
+            key_path.read_bytes(),
+            issuer,
+            mailer_from_env(),
+        )
     except (ConfigError, SetupError) as exc:
         for problem in exc.problems:
             print(f"  - {problem}", file=sys.stderr)
@@ -51,6 +59,7 @@ def run_hosted(public_url: str, host: str, port: int) -> int:
             redis_url(),
             Encryption(require_env("MYAUTH_ENCRYPTION_KEY")),
             public_url,
+            mailer_from_env(),
         )
     except SetupError as exc:
         for problem in exc.problems:
