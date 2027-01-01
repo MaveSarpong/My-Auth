@@ -64,6 +64,9 @@ server within 30 seconds. In the SDK, a project's issuer is its URL, such as
 
 ## Run it with Docker
 
+To put hosted mode on a server with HTTPS and backups, follow the
+[deployment guide](docs/deploy.md). This section is about the image itself.
+
 The image contains both commands, `myauth-server` and `myauth`. By default it starts
 hosted mode on port 8000. Put the variables above in a file that stays out of git, such
 as `.env`, and tell the server its public URL:
