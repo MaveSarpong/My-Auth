@@ -23,6 +23,22 @@ uv run myauth migrate           # creates our tables in a separate `myauth` sche
 uv run myauth-server run        # http://localhost:8000, API docs at /docs
 ```
 
+## Give the server limited database access
+
+`myauth migrate` needs an account that can create a schema. The server itself does not.
+Run `migrate` with your own account, then give the server one that can only reach the
+users table and our tables:
+
+```sql
+CREATE ROLE myauth_server LOGIN PASSWORD '...';
+GRANT SELECT, INSERT, UPDATE ON users TO myauth_server;
+GRANT USAGE ON SCHEMA myauth TO myauth_server;
+GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA myauth TO myauth_server;
+```
+
+Repeat the last line after each `migrate`, because it does not cover new tables. If your
+user IDs come from a `serial` column, also grant `USAGE` on its sequence.
+
 ## Run it for many projects
 
 Hosted mode serves each project at its own URL, such as `/t/shop-app/login`. It needs:
@@ -112,6 +128,29 @@ one address, and they will hit the limit together.
 
 If your frontend is on another domain, list it under `allowed_origins` in `auth.yaml`,
 or browsers will block its calls to the auth server.
+
+## Audit log
+
+Each project's database has a `myauth.audit_log` table with the time, event, user ID and
+address. To see what happened to one account:
+
+```sql
+SELECT at, event, address FROM myauth.audit_log WHERE user_id = '42' ORDER BY at DESC;
+```
+
+| Event | Meaning |
+|---|---|
+| `registered`, `login`, `logout`, `email_verified` | As named |
+| `login_failed` | Wrong password, unknown email (no user ID) or deactivated user |
+| `login_unverified` | Right password, but the email is not confirmed yet |
+| `locked_out` | Too many wrong passwords; recorded once per lockout |
+| `password_changed`, `password_reset` | Other sessions ended too; a reset ends all of them |
+| `password_change_failed` | Wrong current password |
+| `token_reused` | An old refresh token came back, so the session ended. Possible theft |
+| `user_inactive` | The session ended because the user was deactivated |
+
+Entries are deleted after 90 days. Behind a proxy, addresses are only right if
+`FORWARDED_ALLOW_IPS` is set.
 
 ## Replacing keys
 

@@ -30,6 +30,7 @@ from a 4-core, 8 GB development laptop, so they show scale, not production capac
 | 17 | Changing a password needs the old one and ends other sessions | Other devices must log in again | Built |
 | 18 | The server deletes old rows itself | Theft can be noticed for a limited time only | Built |
 | 19 | Replace keys in steps, worked out from the time | A normal change takes over an hour | Built |
+| 20 | Keep the audit log in the tenant's database | Tenants can edit it | Built |
 
 ## Decisions
 
@@ -289,6 +290,7 @@ Every hour, and when it first connects, the server deletes what no longer does a
 | Expired or ended sessions | After a day |
 | Used refresh tokens | After the refresh lifetime, 30 days by default |
 | Expired email links | At the next cleanup |
+| Audit log entries | After 90 days |
 
 - **Why not a separate scheduled job:** it would be one more thing to set up for every
   project, and easy to forget.
@@ -329,6 +331,26 @@ So a signing key is replaced in steps:
 - **Upgrading:** signing keys move to their own table in the control database, and older
   server versions cannot read it. Stop the old servers before starting new ones.
 
+### 20. Keep the audit log in the tenant's database
+
+Logins, failed logins, lockouts, password changes and ended sessions are recorded in the
+`myauth` schema, next to the sessions.
+
+- **Why there:** it is the tenant's data about their own users, and we already store
+  sessions there, so it needs no new kind of access.
+- **Trade-off:** the tenant can change or delete entries. The log helps them investigate,
+  but it proves nothing against them.
+- **No typed emails:** a failed login for an unknown account stores only the address.
+  People sometimes type their password into the email box, and it would end up in the log.
+- **If recording fails:** the request carries on, and the failure goes to the server's own
+  log. Otherwise a user could be told that a password change failed when it had worked.
+- **Not recorded:** ordinary token refreshes, which would make up most of the log, and
+  requests for reset links.
+- **Expected:** one more small write per login. Guessing attacks add rows too, but the
+  login limits cap how many one address can add.
+- **Upgrading:** this adds a table, so every project's database needs `myauth migrate`
+  before the new server will use it.
+
 ## Changes made along the way
 
 | What happened | What we changed | Effect |
@@ -343,6 +365,7 @@ So a signing key is replaced in steps:
 
 ## Known gaps
 
-Needed before public use:
+Every feature we planned to have before public use is built. Still to do before then:
 
-- An audit log
+- A security review by someone who did not write the code
+- A load test on a real server, with many tenants
