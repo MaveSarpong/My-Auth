@@ -1,4 +1,5 @@
 import asyncio
+import uuid
 from collections.abc import AsyncIterator
 from datetime import timedelta
 from typing import Any
@@ -343,3 +344,101 @@ def test_replacing_a_key_file() -> None:
     assert after.verify(token) is None
     assert after.verify(during.issue("42", "s")) == ("42", "s")
     assert len(during.jwks["keys"]) == 2
+
+
+async def events(db: Any) -> list[tuple[str, str | None]]:
+    rows = await db.fetch("SELECT event, user_id, address FROM myauth.audit_log ORDER BY id")
+    assert {row["address"] for row in rows} <= {"127.0.0.1"}
+    return [(row["event"], row["user_id"]) for row in rows]
+
+
+async def test_audit_log_tells_what_happened_to_an_account(client: AsyncClient, db: Any) -> None:
+    tokens = await sign_in(client)
+    await client.post("/login", json={**USER, "password": "nope"})
+    await client.post("/login", json={**USER, "email": "typed-a-password-here"})
+    headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+    for current in ("nope", USER["password"]):
+        body = {"current_password": current, "new_password": "another horse"}
+        await client.post("/change-password", json=body, headers=headers)
+    for _ in range(2):  # the second one ends nothing, so it is not recorded
+        await client.post("/logout", json={"refresh_token": tokens["refresh_token"]})
+    assert await events(db) == [
+        ("registered", "1"),
+        ("login", "1"),
+        ("login_failed", "1"),
+        ("login_failed", None),
+        ("password_change_failed", "1"),
+        ("password_changed", "1"),
+        ("logout", "1"),
+    ]
+    assert "typed-a-password-here" not in str(await db.fetch("SELECT * FROM myauth.audit_log"))
+
+
+async def test_a_lockout_is_recorded_once(client: AsyncClient, db: Any) -> None:
+    await sign_in(client)
+    for _ in range(13):
+        await client.post("/login", json={**USER, "password": "nope"})
+    recorded = await events(db)
+    assert recorded.count(("login_failed", "1")) == 10
+    assert recorded[-1] == ("locked_out", "1")
+    assert recorded.count(("locked_out", "1")) == 1
+
+
+async def test_audit_log_tells_why_a_session_ended(client: AsyncClient, db: Any) -> None:
+    stolen = (await sign_in(client))["refresh_token"]
+    await refresh(client, stolen)
+    for _ in range(2):
+        await refresh(client, stolen)
+    expired = (await client.post("/login", json=USER)).json()["refresh_token"]
+    await db.execute("UPDATE myauth.sessions SET expires_at = now() WHERE revoked_at IS NULL")
+    await refresh(client, expired)  # ordinary, so not recorded
+    current = (await client.post("/login", json=USER)).json()["refresh_token"]
+    await db.execute("UPDATE app_users SET active = false")
+    await refresh(client, current)
+    assert [event for event, _ in await events(db)][2:] == [
+        "token_reused",
+        "login",
+        "login",
+        "user_inactive",
+    ]
+
+
+async def test_login_works_when_the_audit_log_does_not(client: AsyncClient, db: Any) -> None:
+    await db.execute("ALTER TABLE myauth.audit_log RENAME TO broken")
+    await sign_in(client)
+
+
+async def test_a_limited_database_account_is_enough(
+    database: str, db: Any, config_text: str, redis_url: str
+) -> None:
+    """These are the permissions that the README tells tenants to give."""
+    role = f"limited_{uuid.uuid4().hex}"
+    await db.execute(
+        f"""
+        CREATE TABLE orders (id int);
+        CREATE ROLE {role} LOGIN PASSWORD 'limited';
+        GRANT SELECT, INSERT, UPDATE ON app_users TO {role};
+        GRANT USAGE ON SCHEMA myauth TO {role};
+        GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA myauth TO {role};
+        """
+    )
+    url = database.replace("postgres:postgres@", f"{role}:limited@")
+    try:
+        app = create_app(parse_config(config_text), url, redis_url, generate_key(), ISSUER)
+        async with (
+            app.router.lifespan_context(app),
+            AsyncClient(transport=ASGITransport(app), base_url="http://test") as client,
+        ):
+            tokens = await sign_in(client)
+            assert (await refresh(client, tokens["refresh_token"])).status_code == 200
+            headers = {"Authorization": f"Bearer {tokens['access_token']}"}
+            body = {"current_password": USER["password"], "new_password": "another horse"}
+            response = await client.post("/change-password", json=body, headers=headers)
+            assert response.status_code == 204
+        assert len(await events(db)) == 3
+        conn = await asyncpg.connect(url)
+        with pytest.raises(asyncpg.InsufficientPrivilegeError):
+            await conn.fetch("SELECT * FROM orders")
+        await conn.close()
+    finally:
+        await db.execute(f"DROP OWNED BY {role}; DROP ROLE {role}")

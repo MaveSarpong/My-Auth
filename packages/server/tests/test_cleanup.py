@@ -53,6 +53,12 @@ async def test_only_rows_that_no_longer_matter_are_deleted(
             f"(convert_to($1, 'UTF8'), 'reset', '1', 'a@example.com', {expires})",
             name,
         )
+    for name, age in (("old", "91 days"), ("recent", "89 days")):
+        await pool.execute(
+            "INSERT INTO myauth.audit_log (event, address, at) "  # noqa: S608
+            f"VALUES ($1, '192.0.2.1', now() - interval '{age}')",
+            name,
+        )
     async with pool.acquire() as conn:
         users = await inspect_users_table(conn, parse_config(config_text))
     monkeypatch.setattr(store, "CLEANUP_BATCH", 1)  # so that several batches are needed
@@ -63,6 +69,7 @@ async def test_only_rows_that_no_longer_matter_are_deleted(
     tokens = "convert_from(token_hash, 'UTF8')"
     assert await names(pool, "refresh_tokens", tokens) == kept - {"used long ago"}
     assert await names(pool, "email_tokens", tokens) == {"new link"}
+    assert await names(pool, "audit_log", "event") == {"recent"}
 
 
 async def test_a_running_server_cleans_up_by_itself(

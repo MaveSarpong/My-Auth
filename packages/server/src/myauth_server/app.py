@@ -19,7 +19,15 @@ from myauth_server.limits import PER_EMAIL, TooManyAttempts
 from myauth_server.mail import Mailer
 from myauth_server.passwords import Busy, Passwords, needs_upgrade
 from myauth_server.project import Project
-from myauth_server.requests import NewPassword, Registration, Text, limit_address
+from myauth_server.requests import (
+    NewPassword,
+    Registration,
+    Text,
+    client_address,
+    count_guess,
+    limit_address,
+    record,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -154,9 +162,11 @@ def project_app(
             store = await project.store()
             password_hash = await passwords.hash(name, body.password)
             try:
-                return Registered(id=await store.create_user(body.email, password_hash))
+                user_id = await store.create_user(body.email, password_hash)
             except DuplicateEmail:
                 raise HTTPException(409, "Email already registered") from None
+            await record(project, request, "registered", user_id)
+            return Registered(id=user_id)
 
     if project.config.auth.password:
 
@@ -164,21 +174,25 @@ def project_app(
         async def login(body: Credentials, request: Request, response: Response) -> TokenPair:
             await limit_address(project, request)
             # Counted before checking, so parallel guesses cannot slip through.
-            await project.limiter.count(PER_EMAIL, body.email)
+            await count_guess(project, request, body.email)
             store = await project.store()
             user = await store.find_user_by_email(body.email)
             stored = user.password_hash if user else None
             correct = await passwords.verify(name, body.password, stored)
             # One answer for every failure, so callers cannot probe for accounts.
             if not correct or user is None or stored is None or not user.is_active:
+                await record(project, request, "login_failed", user.id if user else None)
                 raise HTTPException(401, "Invalid email or password")
             await project.limiter.clear(PER_EMAIL, body.email)
             if email and not user.email_verified:
+                await record(project, request, "login_unverified", user.id)
                 raise HTTPException(403, "Confirm your email address first")
             if needs_upgrade(stored):
                 upgraded = await passwords.hash(name, body.password)
                 await store.replace_password_hash(user.id, stored, upgraded)
-            return token_pair(await store.start_session(user.id), response)
+            session = await store.start_session(user.id)
+            await record(project, request, "login", user.id)
+            return token_pair(session, response)
 
         @app.post("/change-password", status_code=204)
         async def change_password(
@@ -193,28 +207,32 @@ def project_app(
             if signed_in is None or user is None or not user.is_active:
                 raise HTTPException(401, "Not authenticated")
             # Shares the login lockout, or a stolen access token would allow more guesses.
-            await project.limiter.count(PER_EMAIL, user.email)
+            await count_guess(project, request, user.email)
             old = user.password_hash
             # 403, not 401: apps react to a 401 by refreshing and trying again.
             if not await passwords.verify(name, body.current_password, old) or old is None:
+                await record(project, request, "password_change_failed", user.id)
                 raise HTTPException(403, "Current password is wrong")
             new = await passwords.hash(name, body.new_password)
             if not await store.change_password(user.id, old, new, signed_in[1]):
                 raise HTTPException(403, "Current password is wrong")
+            await record(project, request, "password_changed", user.id)
             await project.limiter.clear(PER_EMAIL, user.email)
 
     @app.post("/refresh")
-    async def refresh(body: RefreshToken, response: Response) -> TokenPair:
+    async def refresh(body: RefreshToken, request: Request, response: Response) -> TokenPair:
         store = await project.store()
-        session = await store.rotate_session(body.refresh_token)
+        session = await store.rotate_session(body.refresh_token, client_address(request))
         if session is None:
             raise HTTPException(401, "Session ended. Please log in again")
         return token_pair(session, response)
 
     @app.post("/logout", status_code=204)
-    async def logout(body: RefreshToken) -> None:
+    async def logout(body: RefreshToken, request: Request) -> None:
         store = await project.store()
-        await store.end_session(body.refresh_token)
+        user_id = await store.end_session(body.refresh_token)
+        if user_id:
+            await record(project, request, "logout", user_id)
 
     @app.get("/.well-known/jwks.json")
     async def jwks(response: Response) -> dict[str, Any]:

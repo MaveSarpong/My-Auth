@@ -26,8 +26,9 @@ PER_INBOX = Limit("inbox", attempts=5, seconds=60 * 60)
 
 
 class TooManyAttempts(Exception):
-    def __init__(self, retry_after: int) -> None:
+    def __init__(self, retry_after: int, first: bool) -> None:
         self.retry_after = retry_after
+        self.first = first  # the attempt that went over the limit, not a later one
 
 
 class Limiter:
@@ -52,7 +53,7 @@ class Limiter:
             logger.error("rate limits are OFF, Redis failed: %s", type(exc).__name__)
             return
         if attempts > limit.attempts:
-            raise TooManyAttempts(max(1, seconds_left))
+            raise TooManyAttempts(max(1, seconds_left), first=attempts == limit.attempts + 1)
 
     async def clear(self, limit: Limit, who: str) -> None:
         try:

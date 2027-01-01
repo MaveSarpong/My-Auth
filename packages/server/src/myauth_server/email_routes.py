@@ -17,7 +17,7 @@ from myauth_server.limits import PER_EMAIL, PER_INBOX
 from myauth_server.mail import Mailer
 from myauth_server.passwords import Passwords
 from myauth_server.project import Project
-from myauth_server.requests import NewPassword, Registration, Text, limit_address
+from myauth_server.requests import NewPassword, Registration, Text, limit_address, record
 
 logger = logging.getLogger(__name__)
 
@@ -105,13 +105,15 @@ def add_email_routes(
         store = await project.store()
         password_hash = await passwords.hash(name, body.password)
         try:
-            await store.create_user(body.email, password_hash)
+            user_id = await store.create_user(body.email, password_hash)
         except DuplicateEmail:
             # Not a verification link: that could activate a password chosen by
             # someone else who signed up with this address first.
             subject = f"Your {email.sender_name} account"
             tasks.add_task(send_link, body.email, "reset", subject, ALREADY_REGISTERED)
         else:
+            # After the response too, so that its timing does not give away new accounts.
+            tasks.add_task(record, project, request, "registered", user_id)
             subject = f"Confirm your email for {email.sender_name}"
             tasks.add_task(send_link, body.email, "verify", subject, VERIFY)
         return Accepted(detail="Check your email to finish signing up")
@@ -128,8 +130,10 @@ def add_email_routes(
     async def verify_email(body: TokenOnly, request: Request) -> None:
         await limit_address(project, request)
         store = await project.store()
-        if not await store.verify_email(body.token):
+        user_id = await store.verify_email(body.token)
+        if user_id is None:
             raise HTTPException(400, "This link has expired or was already used")
+        await record(project, request, "email_verified", user_id)
 
     @app.post("/forgot-password", status_code=202)
     async def forgot_password(
@@ -146,8 +150,10 @@ def add_email_routes(
         await limit_address(project, request)
         store = await project.store()
         password_hash = await passwords.hash(name, body.password)
-        owner = await store.reset_password(body.token, password_hash)
-        if owner is None:
+        used = await store.reset_password(body.token, password_hash)
+        if used is None:
             raise HTTPException(400, "This link has expired or was already used")
+        user_id, owner = used
+        await record(project, request, "password_reset", user_id)
         # Lets the owner back in, even if someone else's guesses locked them out.
         await project.limiter.clear(PER_EMAIL, owner)

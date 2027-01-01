@@ -17,6 +17,8 @@ from myauth_db.users_table import UsersTable
 
 ACQUIRE_SECONDS = 2
 CLEANUP_BATCH = 1000
+# Addresses are personal data, so they are not kept forever.
+AUDIT_KEPT = timedelta(days=90)
 
 
 class DuplicateEmail(Exception):
@@ -162,6 +164,9 @@ class Store:
             self._refresh_ttl,
         )
         await self._delete_batches("myauth.email_tokens", "token_hash", "expires_at < now()")
+        await self._delete_batches(
+            "myauth.audit_log", "id", "at < now() - $1::interval", AUDIT_KEPT
+        )
 
     async def _delete_batches(self, table: str, key: str, condition: str, *values: object) -> None:
         sql = (
@@ -176,6 +181,18 @@ class Store:
                 result: str = await conn.execute(sql, *values)
             deleted = int(result.removeprefix("DELETE "))
 
+    async def record(self, event: str, user_id: str | None, address: str) -> None:
+        async with self._connection() as conn:
+            await self._record(conn, event, user_id, address)
+
+    async def _record(self, conn: Any, event: str, user_id: str | None, address: str) -> None:
+        await conn.execute(
+            "INSERT INTO myauth.audit_log (event, user_id, address) VALUES ($1, $2, $3)",
+            event,
+            user_id,
+            address,
+        )
+
     async def start_session(self, user_id: str) -> Session:
         async with self._connection() as conn, conn.transaction():
             session_id = await conn.fetchval(
@@ -187,7 +204,7 @@ class Store:
             token = await self._add_refresh_token(conn, session_id)
         return Session(session_id, user_id, token)
 
-    async def rotate_session(self, refresh_token: str) -> Session | None:
+    async def rotate_session(self, refresh_token: str, address: str) -> Session | None:
         """Swap a refresh token for a new one. None means: log in again.
 
         The UPDATE both checks and claims the token, so two simultaneous requests
@@ -205,7 +222,10 @@ class Store:
                 digest,
             )
             if row is None or not await self._is_active(conn, row["user_id"]):
-                await self._revoke(conn, digest)
+                user_id = await self._revoke(conn, digest)
+                if user_id:
+                    event = "token_reused" if row is None else "user_inactive"
+                    await self._record(conn, event, user_id, address)
                 return None
             await conn.execute(
                 "UPDATE myauth.sessions SET expires_at = now() + $2::interval "
@@ -216,9 +236,10 @@ class Store:
             token = await self._add_refresh_token(conn, row["id"])
         return Session(row["id"], row["user_id"], token)
 
-    async def end_session(self, refresh_token: str) -> None:
+    async def end_session(self, refresh_token: str) -> str | None:
+        """Returns the user's ID, or None if there was no live session to end."""
         async with self._connection() as conn:
-            await self._revoke(conn, _digest(refresh_token))
+            return await self._revoke(conn, _digest(refresh_token))
 
     async def create_email_token(self, user: User, purpose: str, ttl: timedelta) -> str:
         token = secrets.token_urlsafe(32)
@@ -234,24 +255,25 @@ class Store:
             )
         return token
 
-    async def verify_email(self, token: str) -> bool:
+    async def verify_email(self, token: str) -> str | None:
+        """Returns the user's ID, or None if the token is not valid."""
         async with self._connection() as conn, conn.transaction():
-            return await self._use_email_token(conn, token, "verify") is not None
+            used = await self._use_email_token(conn, token, "verify")
+            return used[0] if used else None
 
-    async def reset_password(self, token: str, password_hash: str) -> str | None:
-        """Returns the user's email, or None if the token is not valid."""
+    async def reset_password(self, token: str, password_hash: str) -> tuple[str, str] | None:
+        """Returns the user's ID and email, or None if the token is not valid."""
         async with self._connection() as conn, conn.transaction():
             used = await self._use_email_token(conn, token, "reset", password_hash)
             if used is None:
                 return None
-            user_id, email = used
             # Whoever knew the old password must not stay signed in.
             await conn.execute(
                 "UPDATE myauth.sessions SET revoked_at = now() "
                 "WHERE user_id = $1 AND revoked_at IS NULL",
-                user_id,
+                used[0],
             )
-            return email
+            return used
 
     async def _use_email_token(
         self, conn: Any, token: str, purpose: str, password_hash: str | None = None
@@ -289,14 +311,17 @@ class Store:
         )
         return active is True
 
-    async def _revoke(self, conn: Any, digest: bytes) -> None:
-        await conn.execute(
+    async def _revoke(self, conn: Any, digest: bytes) -> str | None:
+        user_id: str | None = await conn.fetchval(
             """
-            UPDATE myauth.sessions SET revoked_at = now() WHERE revoked_at IS NULL
+            UPDATE myauth.sessions SET revoked_at = now()
+            WHERE revoked_at IS NULL AND expires_at > now()
             AND id = (SELECT session_id FROM myauth.refresh_tokens WHERE token_hash = $1)
+            RETURNING user_id
             """,
             digest,
         )
+        return user_id
 
     async def _add_refresh_token(self, conn: Any, session_id: str) -> str:
         token = secrets.token_urlsafe(32)

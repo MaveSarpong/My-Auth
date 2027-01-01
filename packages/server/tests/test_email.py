@@ -251,3 +251,18 @@ def test_mail_settings_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> 
     mailer = mailer_from_env()
     assert mailer and mailer.port == 587
     assert "hunter2" not in repr(mailer)
+
+
+async def test_email_events_are_recorded(client: AsyncClient, db: Any, inbox: Inbox) -> None:
+    await post(client, "/register", **AMA)
+    await post(client, "/login", **AMA)
+    await post(client, "/verify-email", token=inbox.token("verify"))
+    await post(client, "/forgot-password", email=AMA["email"])
+    await post(client, "/reset-password", token=inbox.token("reset"), password="another horse")
+    rows = await db.fetch("SELECT event, user_id FROM myauth.audit_log ORDER BY id")
+    assert [tuple(row) for row in rows] == [
+        ("registered", "1"),
+        ("login_unverified", "1"),
+        ("email_verified", "1"),
+        ("password_reset", "1"),
+    ]
