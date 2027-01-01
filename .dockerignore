@@ -1,0 +1,10 @@
+# Only what the build needs, so that secrets and local files can never end up in an image.
+*
+!pyproject.toml
+!uv.lock
+!packages
+**/tests
+**/__pycache__
+**/.env*
+**/*.pem
+**/*.key
