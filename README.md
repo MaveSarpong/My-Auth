@@ -53,6 +53,7 @@ server within 30 seconds. In the SDK, a project's issuer is its URL, such as
 | `POST /login` | `email`, `password` |
 | `POST /refresh` | `refresh_token` |
 | `POST /logout` | `refresh_token` |
+| `POST /change-password` | `current_password`, `new_password`, with an `Authorization: Bearer` access token |
 | `GET /.well-known/jwks.json` | |
 
 With email set up, there are also:

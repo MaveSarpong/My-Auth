@@ -27,6 +27,8 @@ from a 4-core, 8 GB development laptop, so they show scale, not production capac
 | 14 | Only the operator adds tenants, by command line | No self-service sign-up | Built |
 | 15 | Run a separate app for each hosted project | Some memory per project | Built |
 | 16 | Email links that work once, sent after the response | Failed sends are only logged | Built |
+| 17 | Changing a password needs the old one and ends other sessions | Other devices must log in again | Built |
+| 18 | The server deletes old rows itself | Theft can be noticed for a limited time only | Built |
 
 ## Decisions
 
@@ -67,7 +69,7 @@ define arbitrary schemas. Our own tables live in a separate `myauth` schema.
 - **Trade-off:** user IDs may be any type, so sessions store them as text without a
   foreign key. Deleting a user leaves their sessions behind.
 - **Expected:** leftovers are harmless, because refresh checks that the user still
-  exists, but these tables will grow until a cleanup job is built. If a tenant
+  exists, and cleanup removes them once they expire (decision 18). If a tenant
   changes a mapped column while the server runs, logins fail until it is fixed.
 - **Also:** `migrate` and server startup check the table and explain any mismatch,
   rather than letting registration fail later.
@@ -266,6 +268,39 @@ plain SMTP, so any provider works and changing provider needs no code.
 - **Upgrading:** this adds a table, so every project's database needs `myauth migrate`
   before the new server will use it.
 
+### 17. Changing a password needs the old one and ends other sessions
+
+- **Why the old password:** someone who picks up an unlocked laptop or steals an access
+  token must not be able to take over the account.
+- **Why it ends other sessions:** people change passwords when they suspect someone else
+  is in. The device used for the change stays signed in. Reset links sent earlier stop
+  working too.
+- **Limits:** wrong guesses count towards the same lockout as logins.
+- **Trade-off:** other devices keep working until their access token expires, 10 minutes
+  by default, as in decision 1.
+- **Also:** a wrong old password gives a 403, not a 401, because apps react to a 401 by
+  refreshing their token and trying again.
+
+### 18. The server deletes old rows itself
+
+Every hour, and when it first connects, the server deletes what no longer does anything:
+
+| Rows | Deleted |
+|---|---|
+| Expired or ended sessions | After a day |
+| Used refresh tokens | After the refresh lifetime, 30 days by default |
+| Expired email links | At the next cleanup |
+
+- **Why not a separate scheduled job:** it would be one more thing to set up for every
+  project, and easy to forget.
+- **Why used tokens are kept so long:** if a thief uses a stolen token first, we notice
+  when the real user comes back with the same one. Deleting it sooner would miss that.
+- **Trade-off:** someone who uses a session all day, every day, leaves up to about 4,300
+  used tokens at the default settings. Rows are small, and the lookups use indexes.
+- **Expected:** rows go in batches of 1,000, so a large backlog does not hold up logins.
+  With several servers, each one cleans up. That is wasteful but harmless.
+- **Limit:** hosted projects that nobody uses are not cleaned until their next request.
+
 ## Changes made along the way
 
 | What happened | What we changed | Effect |
@@ -282,7 +317,5 @@ plain SMTP, so any provider works and changing provider needs no code.
 
 Needed before public use:
 
-- Password change, which must also end that user's sessions
 - Signing key and encryption key rotation
-- Cleanup of expired sessions
 - An audit log
