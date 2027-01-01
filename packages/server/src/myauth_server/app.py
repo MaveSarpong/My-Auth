@@ -244,6 +244,7 @@ def project_app(
         response.headers["Cache-Control"] = "public, max-age=300"
         return project.signer.jwks
 
+    @app.head("/health", include_in_schema=False)  # some uptime monitors only send HEAD
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}

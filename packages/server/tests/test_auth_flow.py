@@ -448,3 +448,4 @@ async def test_only_the_endpoints_apps_call_have_a_version(client: AsyncClient) 
     assert (await client.post("http://test/login", json=USER)).status_code == 404
     for path in ("/.well-known/jwks.json", "/health"):
         assert (await client.get(f"http://test{path}")).status_code == 200
+    assert (await client.head("http://test/health")).status_code == 200

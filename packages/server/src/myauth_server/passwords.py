@@ -1,5 +1,4 @@
 import asyncio
-import os
 from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -13,6 +12,8 @@ from argon2.exceptions import (
     VerificationError,
     VerifyMismatchError,
 )
+
+from myauth_server.environment import password_workers
 
 _argon2 = PasswordHasher()
 _DUMMY_HASH = _argon2.hash("no such user")
@@ -60,7 +61,7 @@ class Passwords:
     """
 
     def __init__(self, workers: int | None = None, max_waiting: int = 16) -> None:
-        workers = workers or os.cpu_count() or 1
+        workers = workers or password_workers()
         self._executor = ThreadPoolExecutor(workers)
         self._free = workers
         self._max_waiting = max_waiting  # per project

@@ -149,6 +149,7 @@ def create_hosted_app(
     app = FastAPI(title="myauth", lifespan=lifespan, docs_url=None, redoc_url=None)
     add_error_handlers(app)
 
+    @app.head("/health", include_in_schema=False)  # some uptime monitors only send HEAD
     @app.get("/health")
     async def health() -> dict[str, str]:
         return {"status": "ok"}

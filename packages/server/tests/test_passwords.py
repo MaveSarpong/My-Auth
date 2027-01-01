@@ -3,7 +3,9 @@ import asyncio
 import bcrypt
 import pytest
 from argon2.exceptions import HashingError, VerificationError
+from myauth_db import SetupError
 from myauth_server import passwords as passwords_module
+from myauth_server.environment import password_workers
 from myauth_server.passwords import Busy, Passwords, needs_upgrade
 
 
@@ -83,3 +85,12 @@ async def test_giving_up_while_waiting_does_not_lose_a_worker() -> None:
     async with asyncio.timeout(5):
         assert await passwords.hash("shop", "pw")
     passwords.close()
+
+
+def test_the_number_of_workers_can_be_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MYAUTH_PASSWORD_WORKERS", "3")
+    assert password_workers() == 3
+    for wrong in ("0", "-1", "many"):
+        monkeypatch.setenv("MYAUTH_PASSWORD_WORKERS", wrong)
+        with pytest.raises(SetupError, match="MYAUTH_PASSWORD_WORKERS"):
+            password_workers()
