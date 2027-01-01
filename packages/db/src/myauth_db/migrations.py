@@ -43,6 +43,17 @@ MIGRATIONS: list[str] = [
     CREATE INDEX ON myauth.refresh_tokens (used_at);
     CREATE INDEX ON myauth.email_tokens (expires_at);
     """,
+    """
+    CREATE TABLE myauth.audit_log (
+        id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+        at timestamptz NOT NULL DEFAULT now(),
+        event text NOT NULL,
+        user_id text,  -- empty if the email typed in has no account
+        address text NOT NULL
+    );
+    CREATE INDEX ON myauth.audit_log (user_id, at);
+    CREATE INDEX ON myauth.audit_log (at);
+    """,
 ]
 
 _LOCK_ID = 7239105518  # arbitrary; stops two migrate runs from overlapping
