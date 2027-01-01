@@ -1,0 +1,58 @@
+# Hosted mode on one server, with HTTPS. Instructions: docs/deploy.md
+name: myauth-production
+
+services:
+  # The only part that the internet can reach.
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    ports: ["80:80", "443:443"]
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy:/data # certificates
+    depends_on: [myauth]
+
+  myauth:
+    build: ..
+    image: myauth
+    restart: unless-stopped
+    command: myauth-server run-hosted --host 0.0.0.0 --public-url https://${DOMAIN}
+    env_file: .env
+    environment:
+      MYAUTH_CONTROL_DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/myauth_control
+      REDIS_URL: redis://redis:6379
+      # Safe only because nothing but Caddy can reach this container, and Caddy throws
+      # away any address that a visitor claims to have.
+      FORWARDED_ALLOW_IPS: "*"
+    volumes:
+      - ./projects:/work:ro # each project's auth.yaml
+    logging:
+      options: { max-size: 10m, max-file: "5" }
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_started }
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: myauth_control
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -h 127.0.0.1"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Only login limits, which are fine to lose.
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+
+volumes:
+  caddy:
+  postgres:

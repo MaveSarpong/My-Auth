@@ -19,3 +19,6 @@ build/
 
 .vscode/
 .idea/
+
+# Each deployment's own projects
+/deploy/projects/
