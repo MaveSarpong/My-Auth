@@ -4,7 +4,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import Annotated, Any
 
 import asyncpg
-from fastapi import Depends, FastAPI, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
@@ -139,6 +139,8 @@ def project_app(
         expose_headers=["Retry-After"],  # so pages can say how long to wait
     )
     add_error_handlers(app)
+    # A change that would break apps goes into a new version, beside this one.
+    v1 = APIRouter(prefix="/v1")
 
     def token_pair(session: Session, response: Response) -> TokenPair:
         response.headers["Cache-Control"] = "no-store"
@@ -152,11 +154,11 @@ def project_app(
     if email:
         if mailer is None:
             raise SetupError(["this project sends email, so SMTP_HOST must be set"])
-        add_email_routes(app, project, passwords, email, mailer)
+        add_email_routes(v1, project, passwords, email, mailer)
     elif project.config.auth.password:
         # Without email there is no way to keep this private: the caller has to be
         # told that the address is taken.
-        @app.post("/register", status_code=201)
+        @v1.post("/register", status_code=201)
         async def register(body: Registration, request: Request) -> Registered:
             await limit_address(project, request)
             store = await project.store()
@@ -170,7 +172,7 @@ def project_app(
 
     if project.config.auth.password:
 
-        @app.post("/login")
+        @v1.post("/login")
         async def login(body: Credentials, request: Request, response: Response) -> TokenPair:
             await limit_address(project, request)
             # Counted before checking, so parallel guesses cannot slip through.
@@ -194,7 +196,7 @@ def project_app(
             await record(project, request, "login", user.id)
             return token_pair(session, response)
 
-        @app.post("/change-password", status_code=204)
+        @v1.post("/change-password", status_code=204)
         async def change_password(
             body: PasswordChange,
             request: Request,
@@ -219,7 +221,7 @@ def project_app(
             await record(project, request, "password_changed", user.id)
             await project.limiter.clear(PER_EMAIL, user.email)
 
-    @app.post("/refresh")
+    @v1.post("/refresh")
     async def refresh(body: RefreshToken, request: Request, response: Response) -> TokenPair:
         store = await project.store()
         session = await store.rotate_session(body.refresh_token, client_address(request))
@@ -227,13 +229,16 @@ def project_app(
             raise HTTPException(401, "Session ended. Please log in again")
         return token_pair(session, response)
 
-    @app.post("/logout", status_code=204)
+    @v1.post("/logout", status_code=204)
     async def logout(body: RefreshToken, request: Request) -> None:
         store = await project.store()
         user_id = await store.end_session(body.refresh_token)
         if user_id:
             await record(project, request, "logout", user_id)
 
+    app.include_router(v1)
+
+    # No version: the SDK and monitoring look for these at fixed addresses.
     @app.get("/.well-known/jwks.json")
     async def jwks(response: Response) -> dict[str, Any]:
         response.headers["Cache-Control"] = "public, max-age=300"

@@ -8,7 +8,7 @@ import logging
 from datetime import timedelta
 from typing import Literal
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Request
 from myauth_config import Email
 from myauth_db import DuplicateEmail
 from pydantic import BaseModel
@@ -70,7 +70,7 @@ class Accepted(BaseModel):
 
 
 def add_email_routes(
-    app: FastAPI, project: Project, passwords: Passwords, email: Email, mailer: Mailer
+    v1: APIRouter, project: Project, passwords: Passwords, email: Email, mailer: Mailer
 ) -> None:
     name = project.config.project
 
@@ -98,7 +98,7 @@ def add_email_routes(
             # The response has gone out already. The user can ask for another email.
             logger.error("%s: could not send a %s email: %s", name, purpose, type(exc).__name__)
 
-    @app.post("/register", status_code=202)
+    @v1.post("/register", status_code=202)
     async def register(body: Registration, request: Request, tasks: BackgroundTasks) -> Accepted:
         await limit_address(project, request)
         await project.limiter.count(PER_INBOX, body.email)
@@ -118,7 +118,7 @@ def add_email_routes(
             tasks.add_task(send_link, body.email, "verify", subject, VERIFY)
         return Accepted(detail="Check your email to finish signing up")
 
-    @app.post("/resend-verification", status_code=202)
+    @v1.post("/resend-verification", status_code=202)
     async def resend(body: EmailOnly, request: Request, tasks: BackgroundTasks) -> Accepted:
         await limit_address(project, request)
         await project.limiter.count(PER_INBOX, body.email)
@@ -126,7 +126,7 @@ def add_email_routes(
         tasks.add_task(send_link, body.email, "verify", subject, VERIFY)
         return Accepted(detail="If that email needs confirming, we have sent a new link")
 
-    @app.post("/verify-email", status_code=204)
+    @v1.post("/verify-email", status_code=204)
     async def verify_email(body: TokenOnly, request: Request) -> None:
         await limit_address(project, request)
         store = await project.store()
@@ -135,7 +135,7 @@ def add_email_routes(
             raise HTTPException(400, "This link has expired or was already used")
         await record(project, request, "email_verified", user_id)
 
-    @app.post("/forgot-password", status_code=202)
+    @v1.post("/forgot-password", status_code=202)
     async def forgot_password(
         body: EmailOnly, request: Request, tasks: BackgroundTasks
     ) -> Accepted:
@@ -145,7 +145,7 @@ def add_email_routes(
         tasks.add_task(send_link, body.email, "reset", subject, RESET)
         return Accepted(detail="If that email has an account, we have sent a link")
 
-    @app.post("/reset-password", status_code=204)
+    @v1.post("/reset-password", status_code=204)
     async def reset_password(body: PasswordReset, request: Request) -> None:
         await limit_address(project, request)
         store = await project.store()

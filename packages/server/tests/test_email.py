@@ -70,7 +70,7 @@ async def client(
     app = create_app(config, database, redis_url, generate_key(), ISSUER, inbox)  # type: ignore[arg-type]
     async with (
         app.router.lifespan_context(app),
-        AsyncClient(transport=ASGITransport(app), base_url="http://test") as http,
+        AsyncClient(transport=ASGITransport(app), base_url="http://test/v1") as http,
     ):
         yield http
 

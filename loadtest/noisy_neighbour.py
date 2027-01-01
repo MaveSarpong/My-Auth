@@ -73,7 +73,7 @@ async def login(http: httpx.AsyncClient, project: str, user: int, results: Resul
     start = time.perf_counter()
     try:
         response = await http.post(
-            f"/t/{project}/login",
+            f"/t/{project}/v1/login",
             json={"email": f"user{user}@example.com", "password": PASSWORD},
             headers={"X-Forwarded-For": address},
         )

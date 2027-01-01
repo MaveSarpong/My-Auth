@@ -35,7 +35,7 @@ async def client(
     async with (
         app.router.lifespan_context(app),
         AsyncClient(
-            transport=ASGITransport(app, raise_app_exceptions=False), base_url="http://test"
+            transport=ASGITransport(app, raise_app_exceptions=False), base_url="http://test/v1"
         ) as http,
     ):
         yield http
@@ -56,7 +56,7 @@ async def refresh(client: AsyncClient, token: str) -> Response:
 
 async def test_access_token_verifies_with_only_the_public_key(client: AsyncClient) -> None:
     tokens = await sign_in(client)
-    jwks = jwt.PyJWKSet.from_dict((await client.get("/.well-known/jwks.json")).json())
+    jwks = jwt.PyJWKSet.from_dict((await client.get("http://test/.well-known/jwks.json")).json())
     key = jwks[jwt.get_unverified_header(tokens["access_token"])["kid"]]
     claims = jwt.decode(
         tokens["access_token"], key, algorithms=["EdDSA"], audience="demo-app", issuer=ISSUER
@@ -66,7 +66,7 @@ async def test_access_token_verifies_with_only_the_public_key(client: AsyncClien
 
 
 async def test_jwks_never_contains_the_private_key(client: AsyncClient) -> None:
-    [key] = (await client.get("/.well-known/jwks.json")).json()["keys"]
+    [key] = (await client.get("http://test/.well-known/jwks.json")).json()["keys"]
     assert set(key) == {"kty", "crv", "x", "kid", "use", "alg"}
 
 
@@ -183,7 +183,7 @@ async def test_server_works_with_uuid_ids_that_have_no_default(
     app = create_app(parse_config(config_text), empty_database, redis_url, generate_key(), ISSUER)
     async with (
         app.router.lifespan_context(app),
-        AsyncClient(transport=ASGITransport(app), base_url="http://test") as http,
+        AsyncClient(transport=ASGITransport(app), base_url="http://test/v1") as http,
     ):
         token = (await sign_in(http))["refresh_token"]
         assert (await refresh(http, token)).status_code == 200
@@ -237,7 +237,7 @@ async def test_one_address_cannot_keep_trying_different_emails(client: AsyncClie
         guess = {"email": f"{n}@example.com", "password": "wrong"}
         statuses.append((await client.post("/login", json=guess)).status_code)
     assert statuses == [401] * 30 + [429] * 2
-    assert (await client.get("/health")).status_code == 200
+    assert (await client.get("http://test/health")).status_code == 200
 
 
 async def test_login_still_works_without_redis(
@@ -247,7 +247,7 @@ async def test_login_still_works_without_redis(
     app = create_app(parse_config(config_text), database, dead_redis, generate_key(), ISSUER)
     async with (
         app.router.lifespan_context(app),
-        AsyncClient(transport=ASGITransport(app), base_url="http://test") as http,
+        AsyncClient(transport=ASGITransport(app), base_url="http://test/v1") as http,
     ):
         await sign_in(http)
     assert "rate limits are OFF" in caplog.text
@@ -427,7 +427,7 @@ async def test_a_limited_database_account_is_enough(
         app = create_app(parse_config(config_text), url, redis_url, generate_key(), ISSUER)
         async with (
             app.router.lifespan_context(app),
-            AsyncClient(transport=ASGITransport(app), base_url="http://test") as client,
+            AsyncClient(transport=ASGITransport(app), base_url="http://test/v1") as client,
         ):
             tokens = await sign_in(client)
             assert (await refresh(client, tokens["refresh_token"])).status_code == 200
@@ -442,3 +442,9 @@ async def test_a_limited_database_account_is_enough(
         await conn.close()
     finally:
         await db.execute(f"DROP OWNED BY {role}; DROP ROLE {role}")
+
+
+async def test_only_the_endpoints_apps_call_have_a_version(client: AsyncClient) -> None:
+    assert (await client.post("http://test/login", json=USER)).status_code == 404
+    for path in ("/.well-known/jwks.json", "/health"):
+        assert (await client.get(f"http://test{path}")).status_code == 200

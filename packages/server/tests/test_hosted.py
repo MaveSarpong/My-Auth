@@ -35,7 +35,7 @@ class Server:
         return parse_config(text.replace("shop.example.com", f"{site}.example.com"))
 
     async def post(self, project: str, path: str, body: Any = USER, **options: Any) -> Any:
-        return await self.http.post(f"/t/{project}/{path}", json=body, **options)
+        return await self.http.post(f"/t/{project}/v1/{path}", json=body, **options)
 
     async def sign_in(self, project: str) -> dict[str, Any]:
         assert (await self.post(project, "register")).status_code == 201
@@ -108,7 +108,7 @@ async def test_a_token_works_only_for_its_own_project(server: Server) -> None:
 async def test_origins_are_per_project(server: Server) -> None:
     async def allowed(project: str, origin: str) -> bool:
         headers = {"Origin": origin, "Access-Control-Request-Method": "POST"}
-        response = await server.http.options(f"/t/{project}/login", headers=headers)
+        response = await server.http.options(f"/t/{project}/v1/login", headers=headers)
         return "access-control-allow-origin" in response.headers
 
     assert await allowed("shop-app", "https://shop.example.com")
@@ -126,7 +126,7 @@ async def test_a_lockout_in_one_project_does_not_reach_another(server: Server) -
 
 
 async def test_unknown_projects_are_not_found(server: Server) -> None:
-    for path in ("/t/nope/login", "/t/nope/.well-known/jwks.json", "/login"):
+    for path in ("/t/nope/v1/login", "/t/nope/.well-known/jwks.json", "/v1/login"):
         assert (await server.http.post(path, json=USER)).status_code == 404
     assert (await server.http.get("/health")).status_code == 200
 
