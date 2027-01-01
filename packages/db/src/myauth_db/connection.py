@@ -17,8 +17,10 @@ class SetupError(Exception):
 
 
 def clean_url(url: str) -> str:
-    """Accept SQLAlchemy-style URLs such as postgresql+asyncpg://"""
-    return re.sub(r"^(postgres(?:ql)?)\+\w+://", r"\1://", url)
+    """Accept SQLAlchemy-style URLs such as postgresql+asyncpg://, and Neon's, which
+    have a setting that asyncpg does not know and would pass on to the database."""
+    url = re.sub(r"^(postgres(?:ql)?)\+\w+://", r"\1://", url)
+    return re.sub(r"([?&])channel_binding=\w+(&|$)", r"\1", url).rstrip("?&")
 
 
 def database_url(config: AuthConfig) -> str:

@@ -5,6 +5,7 @@ import pytest
 from myauth_config import parse_config
 from myauth_db import (
     SetupError,
+    clean_url,
     connection,
     database_url,
     inspect_users_table,
@@ -76,3 +77,14 @@ async def test_idle_connections_close_and_reopen(
         assert await pool.fetchval("SELECT 1") == 1
     finally:
         await pool.close()
+
+
+def test_settings_that_asyncpg_does_not_know_are_removed() -> None:
+    base = "postgresql://u:p@host/db"
+    for query, expected in (
+        ("?sslmode=require&channel_binding=require", "?sslmode=require"),
+        ("?channel_binding=require&sslmode=require", "?sslmode=require"),
+        ("?channel_binding=require", ""),
+        ("?sslmode=require", "?sslmode=require"),
+    ):
+        assert clean_url(base + query) == base + expected
